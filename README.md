@@ -4,10 +4,11 @@
 
 ## Features
 
-- OpenAI-compatible `POST /v1/chat/completions` (streaming and non-streaming) and `GET /v1/models`
+- OpenAI-compatible `POST /v1/chat/completions` (streaming and non-streaming) and `GET /v1/models` (filtered by config exposure rules and the all-enabled-accounts plan intersection, with 15-minute ETag/`304` catalog refresh)
+- Web tool endpoints `POST /v1/web-search` and `POST /v1/web-fetch` bridged to Command Code with multi-account failover
 - Multiple Command Code accounts with round-robin rotation and automatic failover (`401`/`403`/`429`/5xx), including per-account 429 cooldown
 - Multiple local client API keys with per-key request and token accounting
-- Command Code quota dashboard: 5-hour / weekly / estimated monthly progress bars, credit balances, plan and billing period, refreshed in the background every 5 minutes
+- Command Code quota dashboard: 5-hour / weekly / estimated monthly progress bars, credit balances, plan and billing period, refreshed in the background every 5 minutes; a collapsible per-account tracker estimates each boosted model's remaining USD allowance from the official per-model allowance table
 - Embedded single-file WebUI: usage dashboard, account/key management, model exposure editor, live settings, and log tail
 - Browser OAuth helper for obtaining a Command Code API key (CLI or WebUI); each OAuth run adds an account
 - Local bearer-token auth for clients, separate admin password for the WebUI
@@ -132,12 +133,14 @@ api_keys:
     key: ccgw-another-client-key
 admin_password: kR7vBn2xQm9T
 webui: true
+disable_session_identity: false
 commandcode:
   base_url: https://api.commandcode.ai
   accounts:
     - name: main
       api_key: your-command-code-api-key
       enabled: true
+      pause_below_credits: 10
     - name: backup
       api_key: another-command-code-api-key
 host: localhost
@@ -154,6 +157,7 @@ Fields:
 - `api_keys` — local bearer keys that clients use to call this gateway. Requests and token usage are tracked per key. Manage them in the WebUI; changes apply immediately and persist here.
 - `admin_password` — password for the WebUI admin API. Generated on first start when empty and printed once.
 - `webui` — set to `false` to disable serving the embedded WebUI and admin API entirely.
+- `disable_session_identity` — when `true`, upstream requests omit `X-Session-Id` and the body `threadId` (generation and web-tool calls). Defaults to `false`. Per issue #21 reports and maintainer testing, disabling it may improve TPS on some routes, but may make requests easier to identify; cache hits are then decided by the upstream.
 - `commandcode.accounts` — list of Command Code credentials. Requests rotate across enabled accounts (see below). The legacy single-key field `commandcode.api_key` is still accepted and migrated to a one-entry list on load.
 - `commandcode.base_url` — Command Code API base URL.
 - `host` — HTTP listen host. Defaults to `localhost`; use `0.0.0.0` to listen on all interfaces.
@@ -167,6 +171,7 @@ New configs exclude `gpt-`, `claude-`, and `gemini-` by default. These prefixes 
 Every chat request is sent with the next enabled account in round-robin order. When an account fails with `401`, `403`, `429`, or a 5xx, the request is retried with the next account automatically:
 
 - A `429` puts the account into cooldown for the upstream `Retry-After` duration (60 seconds by default); cooldown accounts are skipped until they recover. If every enabled account is cooling down, the client receives `429 rate_limit_error` with the earliest recovery time.
+- `pause_below_credits` parks an account while its remaining monthly credits are at or below that value (`0` disables it). The value is counted in plan credits, not USD — the same unit the quota bars show. Parked accounts are skipped and resume automatically once a quota refresh shows the balance recovered. If every enabled account is parked, the client receives `503 quota_paused`.
 - `400`/`422` (bad request) and client-canceled contexts are not retried.
 - Failover happens before any bytes are sent to the client; once a stream has started it is never replayed on another account.
 - Per-account request/token counters persist in `usage.json`; error state, last error, and cooldown windows are runtime-only and visible in the WebUI.
@@ -193,8 +198,8 @@ Log in with the server address and `admin_password`. The same `internal/web/inde
 Tabs:
 
 - **Overview** — version, uptime, listen address, usage counters, account/key/model summaries, and a quota sync summary (synced / exceeded / low-balance accounts, last refresh)
-- **Accounts** — add (paste a key, or run OAuth and paste the redirect link when the browser cannot reach the server), edit name/key, enable/disable, connectivity test, quota refresh, delete; per-account requests, tokens, errors, cooldown state, last error, and quota. OAuth-added accounts are named after the Command Code user automatically
-- **Models** — checkbox list of upstream models; checked = exposed via `/v1/models` and callable, unchecked = hidden. This is the editor for `exclude_models` and applies live. The catalog is fetched at startup and re-fetched automatically every 30 minutes; a **Refresh models** button re-fetches on demand so newly released upstream models appear without a restart
+- **Accounts** — add (paste a key, or run OAuth and paste the redirect link when the browser cannot reach the server), edit name/key, enable/disable, connectivity test, quota refresh, delete; per-account requests, tokens, errors, cooldown state, last error, quota, and a collapsible **Available Models (N)** pill list showing models allowed for that account's plan/credits. OAuth-added accounts are named after the Command Code user automatically
+- **Models** — checkbox list of upstream models with metadata badges (`Go`/`Pro`/`Max`/`Ultra`/`Extra`, `Vision`, `Thinking`, `ZDR`, `Hidden`) and an info banner when the all-accounts plan intersection filters `/v1/models`; checked = exposed via `/v1/models` and callable, unchecked = hidden. This is the editor for `exclude_models` and applies live. The catalog is fetched at startup and re-fetched automatically every 15 minutes; a **Refresh models** button re-fetches on demand so newly released upstream models appear without a restart
 - **Keys** — create local client API keys, enable/disable, copy, delete; per-key usage (see [Client keys](#client-keys))
 - **Settings** — edit `base_url` (live), `host`/`port`/`webui` (persisted, applied on restart), and change the admin password (requires the current password; every existing admin session is kicked afterwards)
 - **Logs** — tail of the in-memory log ring (last 500 lines)
@@ -208,11 +213,13 @@ Security notes: admin authentication is rate limited per source IP (5 failed att
 The Accounts tab shows each account's Command Code quota, read with the same API key from the undocumented `/alpha/*` endpoints (`whoami`, `billing/credits`, `billing/subscriptions`, `usage/summary`):
 
 - **5-hour** and **weekly** bars come straight from the upstream `windowLimits` objects. Bars grade amber at ≥50% used, heavier amber at ≥75%, and red at ≥90%.
-- **Monthly** is *derived*: the API exposes no monthly window, so the cap comes from the community CLI's plan mapping (`individual-pro` → 30, `individual-pro-v1` → 80, …), with `used = cap − remaining credits`. It is labelled as estimated; unknown plans fall back to balance-only display.
-- Credit balances (monthly remaining / purchased / free), plan name and status, billing-period end, and billing-period totals.
+- **Monthly** is *derived*: the API exposes no monthly window, so the cap is the observed allowance, `remaining credits + billing-period spend`. Command Code scales the credit windows and the monthly allowance per model, so this follows the model actually in use instead of a hardcoded dollar figure. When the usage aggregate is unavailable the UI falls back to the community CLI's plan mapping (`individual-pro` → 30, `individual-pro-v1` → 80, …).
+- Credit balances (monthly remaining / purchased / free), plan name and status, billing-period end, and billing-period totals. Every bar and balance is labelled in **plan credits**, the unit the API reports, never in USD.
+- Command Code grants a credit pool per plan and scales it per model. On GOAT with DeepSeek V4.1 Flash the pool is 70 credits, split into a 14-credit 5-hour window, a 35-credit weekly window, and the 70-credit monthly allowance — 0.7× the advertised $20 / $50 / $100, so 35 credits/week is roughly $50 of list-price DeepSeek V4.1 Flash usage. A bar at 100% therefore means the plan's real window limit, not a smaller dollar cap. Other plans and models report their own caps; nothing is hardcoded here.
 - A per-account **refresh quota** button and a **refresh all** button (which returns immediately and refreshes in the background).
+- Each card has a collapsible **Boosted allowance** tracker. Command Code publishes a monthly allowance per model (the "boosted usage" deals), all charged from the same credit pool, so one model's dollars per credit differ from another's. The table shows, per boosted model, its advertised allowance, the multiplier against the plan's credit pool, and the remaining USD allowance derived from the account's remaining credits; the summary line also estimates the 5-hour and weekly windows. The catalog is vendored from [commandcode-catalog](https://github.com/peach0x33a/commandcode-catalog) (`internal/app/allowances.json`, refreshed with `go generate ./internal/app`) and embedded in the binary - no network call, no configuration. These USD figures are **estimates** labelled `est`; the credit numbers remain authoritative, and plans without a published per-model table (Provider, Ultra, Max) show no tracker.
 
-Quota refresh runs once shortly after startup and every 5 minutes afterwards; the latest snapshot is cached in `usage.json` so it survives restarts. A failed query keeps the last successful snapshot and only records the error and check time. These endpoints come from [commandcode-usage](https://github.com/MAXeaglet/commandcode-usage); they are unofficial, so the parser tolerates field drift (camelCase or snake_case, epoch seconds / milliseconds / ISO timestamps, flat or `data`-wrapped responses).
+Quota refresh runs once shortly after startup and every 5 minutes afterwards; the latest snapshot is cached in `usage.json` so it survives restarts. Disabled accounts (`enabled: false`) are skipped by the timed refresh, but their last successful snapshot is kept, and the manual refresh endpoints still apply to them. A failed query keeps the last successful snapshot and only records the error and check time. These endpoints come from [commandcode-usage](https://github.com/MAXeaglet/commandcode-usage); they are unofficial, so the parser tolerates field drift (camelCase or snake_case, epoch seconds / milliseconds / ISO timestamps, flat or `data`-wrapped responses).
 
 ### Admin API
 
@@ -222,7 +229,7 @@ The UI talks to a JSON API under `/admin/api/*`, authenticated with `Authorizati
 GET    /admin/api/overview
 GET    /admin/api/accounts
 POST   /admin/api/accounts             {"name": "...", "api_key": "..."}
-PATCH  /admin/api/accounts/{id}        {"enabled": true}, {"name": "..."} or {"api_key": "..."}
+PATCH  /admin/api/accounts/{id}        {"enabled": true}, {"name": "..."}, {"api_key": "..."} or {"pause_below_credits": 10}
 DELETE /admin/api/accounts/{id}
 POST   /admin/api/accounts/{id}/test
 POST   /admin/api/accounts/{id}/quota/refresh
@@ -244,7 +251,7 @@ GET    /admin/api/oauth/status
 POST   /admin/api/oauth/cancel
 ```
 
-`GET /admin/api/accounts` includes a nested `quota` object per account; `GET /admin/api/overview` includes a `quotas` summary (`synced`, `exceeded`, `low_balance`, `last_checked_at`).
+`GET /admin/api/accounts` includes a nested `quota` object per account, a `boosted` object (`plan`, `pool_credits`, `standard_usd`, `standard_models`, `models[]` with `allowance_usd` / `factor` / `remaining_usd` / `five_hour_usd` / `weekly_usd`, plus the catalog source and capture date), and `available_models` / `available_model_count` computed from the account's plan and credits; `GET /admin/api/models` returns model capability/plan metadata (`category`, `minimum_plan`, `max_output_tokens`, `vision`, `thinking`, `zdr`, `hidden`, `in_plan_intersection`) plus top-level `plan_intersection_active` and `plan_intersection_count`; `GET /admin/api/overview` includes a `quotas` summary (`synced`, `exceeded`, `low_balance`, `last_checked_at`).
 
 ## HTTP API
 
@@ -280,7 +287,26 @@ Usage is persisted to `usage.json`, which is ignored by git. Cached quota snapsh
 
 ### `GET /v1/models`
 
-Returns the model list after applying `exclude_models` filtering, so excluded models do not appear. Each entry carries a `context_window` field when the upstream reports one.
+Returns the non-hidden upstream model catalog after applying `exclude_models`/`expose_models` filtering and the plan/credit intersection across all enabled accounts (failing open if no enabled account has quota/plan info yet). The catalog refreshes in the background every 15 minutes using conditional ETag (`If-None-Match` / `304`) requests. Each entry carries `context_window` and capability metadata when reported by upstream.
+
+### `POST /v1/web-search`
+
+Requires local client Bearer auth. Bridges web search requests to Command Code's `/v1/web-search` with multi-account rotation, failover, `X-Cmd-Zdr`, and `X-Session-Id` forwarding.
+
+Request body:
+
+- `query` (required, non-empty string)
+- `numResults` (optional integer, `1`–`10`)
+- `allowedDomains`, `blockedDomains` (optional string arrays)
+
+### `POST /v1/web-fetch`
+
+Requires local client Bearer auth. Bridges page fetch requests to Command Code's `/v1/web-fetch` with multi-account rotation, failover, `X-Cmd-Zdr`, and `X-Session-Id` forwarding.
+
+Request body:
+
+- `url` (required, non-empty string)
+- `format` (optional: `"markdown"`, `"text"`, or `"html"`)
 
 ### `POST /v1/chat/completions`
 
@@ -295,6 +321,12 @@ deepseek-ai/deepseek-v4-flash       ✗ wrong provider prefix
 ```
 
 **Supported request styles:** plain text messages, multimodal content arrays, `stream: true` server-sent events, and `stream: false` JSON responses.
+
+**Reasoning effort:** `reasoning_effort` is forwarded to Command Code as `params.reasoning_effort`. Accepted values are `off`, `low`, `medium`, `high`, `xhigh`, and `max`; `none` maps to `off` and `minimal` maps to `low`. Omitting the field leaves the upstream model/provider default in effect. Unsupported values return `400 invalid_request_error`. Each chat request logs a `[CHAT] model=... reasoning_effort=...` line; aliases show the forwarded value plus the original spelling.
+
+**Sampling & tool choice:** `temperature` (in `[0, 2]`, including `0`) is forwarded to Command Code as `params.temperature` when provided, and omitted otherwise; out-of-range values return `400 invalid_request_error`. `tool_choice` supports `"auto"`, `"required"`, `"none"` (clears forwarded tools), and `{"type":"function","function":{"name":"..."}}` (narrows forwarded tools to the named function); unknown tools or unsupported values return `400 invalid_request_error`.
+
+**Session affinity & prompt caching:** Each conversation derives a stable RFC 4122 UUID sent in `x-session-id` and `threadId` so multi-turn requests stick to the same upstream cache affinity without colliding across unrelated conversations. Precedence: `X-Session-Id` header → `prompt_cache_key` body field → deterministic hash of `(model, system, first user message)`. With multiple upstream accounts configured, requests prefer the same account for the same session ID and automatically fail over to the next healthy account on rate limits or errors.
 
 **Images:** the gateway accepts several image shapes and converts them to Command Code image blocks:
 

@@ -25,11 +25,15 @@ type CCClient struct {
 	// APIKey is only used when Pool is nil (tests / legacy construction).
 	APIKey  string
 	Pool    *AccountPool
+	Quota   *QuotaService
 	BaseURL string
 	Client  *http.Client
 
-	// baseURLMu guards BaseURL, which the admin API can update at runtime.
-	baseURLMu sync.RWMutex
+	// baseURLMu guards BaseURL, zdr, and disableSessionID, which the admin API
+	// can update at runtime.
+	baseURLMu        sync.RWMutex
+	zdr              string
+	disableSessionID bool
 }
 
 func NewCCClient(apiKey, baseURL string) *CCClient {
@@ -54,6 +58,68 @@ func (c *CCClient) SetBaseURL(url string) {
 	c.baseURLMu.Lock()
 	defer c.baseURLMu.Unlock()
 	c.BaseURL = url
+}
+
+func (c *CCClient) ZDRMode() string {
+	c.baseURLMu.RLock()
+	defer c.baseURLMu.RUnlock()
+	if mode, ok := normalizeGlobalZDRMode(c.zdr); ok {
+		return mode
+	}
+	return ZDROff
+}
+
+func (c *CCClient) SetZDRMode(mode string) {
+	norm, ok := normalizeGlobalZDRMode(mode)
+	if !ok {
+		norm = ZDROff
+	}
+	c.baseURLMu.Lock()
+	defer c.baseURLMu.Unlock()
+	c.zdr = norm
+}
+
+// SessionIDDisabled reports whether the upstream session identity is
+// suppressed for generation and web-tool requests.
+func (c *CCClient) SessionIDDisabled() bool {
+	c.baseURLMu.RLock()
+	defer c.baseURLMu.RUnlock()
+	return c.disableSessionID
+}
+
+func (c *CCClient) SetSessionIDDisabled(disabled bool) {
+	c.baseURLMu.Lock()
+	defer c.baseURLMu.Unlock()
+	c.disableSessionID = disabled
+}
+
+const defaultCmdZdrValue = "1"
+
+func (c *CCClient) effectiveZDR(ctx context.Context, acct *Account) string {
+	if acct != nil {
+		switch acct.ZDRMode() {
+		case ZDROn:
+			return defaultCmdZdrValue
+		case ZDROff:
+			return ""
+		}
+	}
+	switch c.ZDRMode() {
+	case ZDROn:
+		return defaultCmdZdrValue
+	case ZDRPassthrough:
+		return normalizeClientZDRValue(cmdZdrFrom(ctx))
+	default:
+		return ""
+	}
+}
+
+func normalizeClientZDRValue(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" || v == "0" || strings.EqualFold(v, "false") {
+		return ""
+	}
+	return defaultCmdZdrValue
 }
 
 func (c *CCClient) pool() *AccountPool {
@@ -126,7 +192,7 @@ func normalizeUpstreamError(status int, body []byte, header http.Header) *upstre
 	}
 
 	retryAfter := header.Get("Retry-After")
-	if status == http.StatusTooManyRequests && retryAfter == "" {
+	if (status == http.StatusTooManyRequests || strings.EqualFold(code, "RATE_LIMITED")) && retryAfter == "" {
 		retryAfter = retryAfterFromRateLimit(reset, message, time.Now())
 	}
 	requestID := header.Get("x-request-id")
@@ -198,10 +264,23 @@ func (c *CCClient) Send(ctx context.Context, req *ChatRequest) (*http.Response, 
 		return nil, nil, err
 	}
 
+	sessionID := deriveSessionID(ctx, req, ccReq.Params.Model, ccReq.Params.System)
+	upstreamSessionID := sessionID
+	if c.SessionIDDisabled() {
+		upstreamSessionID = ""
+	}
+	ccReq.ThreadID = upstreamSessionID
+
 	body, err := json.Marshal(ccReq)
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshal cc request: %w", err)
 	}
+
+	log.Printf("%s model=%s reasoning_effort=%s",
+		colorize("[CHAT]", ansiBlue),
+		sanitizeLogField(ccReq.Params.Model),
+		sanitizeLogField(reasoningEffortLogValue(req.ReasoningEffort, ccReq.Params.ReasoningEffort)),
+	)
 
 	pool := c.pool()
 	attempts := pool.EnabledCount()
@@ -214,21 +293,44 @@ func (c *CCClient) Send(ctx context.Context, req *ChatRequest) (*http.Response, 
 		}
 	}
 
+	candidates := pool.AcquireOrder(sessionID)
+	modelInfo, hasModel := lookupModelInfo(ccReq.Params.Model)
+	if len(candidates) > 0 && hasModel && modelInfo.ZDR != nil && !*modelInfo.ZDR {
+		zdrAllowed := make([]*Account, 0, len(candidates))
+		for _, acct := range candidates {
+			if c.effectiveZDR(ctx, acct) != defaultCmdZdrValue {
+				zdrAllowed = append(zdrAllowed, acct)
+			}
+		}
+		if len(zdrAllowed) == 0 {
+			return nil, nil, &invalidRequestError{message: fmt.Sprintf("model %q does not support zero data retention (ZDR)", ccReq.Params.Model)}
+		}
+		candidates = zdrAllowed
+	}
+	if c.Quota != nil && hasModel && len(candidates) > 0 {
+		quotaAllowed := make([]*Account, 0, len(candidates))
+		for _, acct := range candidates {
+			if ModelAllowedForQuota(modelInfo, c.Quota.Get(acct.ID)) {
+				quotaAllowed = append(quotaAllowed, acct)
+			}
+		}
+		if len(quotaAllowed) > 0 {
+			candidates = quotaAllowed
+		}
+	}
+
 	var lastErr error
 	var lastAcct *Account
-	for attempt := 0; attempt < attempts; attempt++ {
-		acct := pool.Acquire()
-		if acct == nil {
-			// Every enabled account is cooling down from a 429.
-			break
-		}
+	for _, acct := range candidates {
 		lastAcct = acct
-		resp, err := c.doSend(ctx, body, acct.APIKey)
+		resp, err := c.doSend(ctx, body, acct.APIKey, c.effectiveZDR(ctx, acct), upstreamSessionID)
 		if err == nil {
 			acct.RecordSuccess()
 			return resp, acct, nil
 		}
-		acct.RecordFailure(err)
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			acct.RecordFailure(err)
+		}
 		if !shouldFailover(err) {
 			return nil, acct, err
 		}
@@ -239,12 +341,25 @@ func (c *CCClient) Send(ctx context.Context, req *ChatRequest) (*http.Response, 
 		return nil, lastAcct, lastErr
 	}
 
-	wait := pool.EarliestRateLimitWait(time.Now()).Round(time.Second)
+	if paused := pool.PausedCount(); paused > 0 {
+		message := fmt.Sprintf("%d Command Code account(s) paused below the remaining-credit threshold", paused)
+		if waitSecs := ceilRateLimitSeconds(pool.EarliestRateLimitWait(time.Now())); waitSecs > 0 {
+			message += fmt.Sprintf("; next rate-limited account available in %s", time.Duration(waitSecs)*time.Second)
+		}
+		return nil, nil, &upstreamAPIError{
+			Status:  http.StatusServiceUnavailable,
+			Type:    "server_error",
+			Code:    "quota_paused",
+			Message: message,
+		}
+	}
+
+	waitSecs := ceilRateLimitSeconds(pool.EarliestRateLimitWait(time.Now()))
 	retryAfter := ""
 	message := "all Command Code accounts are rate limited"
-	if wait > 0 {
-		retryAfter = strconv.FormatInt(int64(wait.Seconds()), 10)
-		message += fmt.Sprintf("; next account available in %s", wait)
+	if waitSecs > 0 {
+		retryAfter = strconv.FormatInt(waitSecs, 10)
+		message += fmt.Sprintf("; next account available in %s", time.Duration(waitSecs)*time.Second)
 	}
 	return nil, nil, &upstreamAPIError{
 		Status:     http.StatusTooManyRequests,
@@ -253,6 +368,13 @@ func (c *CCClient) Send(ctx context.Context, req *ChatRequest) (*http.Response, 
 		Message:    message,
 		RetryAfter: retryAfter,
 	}
+}
+
+func ceilRateLimitSeconds(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	return int64((d + time.Second - 1) / time.Second)
 }
 
 // shouldFailover reports whether an error is worth retrying with a different
@@ -269,31 +391,65 @@ func shouldFailover(err error) bool {
 	var upstreamErr *upstreamAPIError
 	if errors.As(err, &upstreamErr) {
 		switch upstreamErr.Status {
-		case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout, http.StatusTooManyRequests:
 			return true
+		case http.StatusBadRequest, http.StatusPaymentRequired:
+			return isAccountCreditOrPlanError(upstreamErr)
 		}
 		return upstreamErr.Status >= http.StatusInternalServerError
 	}
 	return true
 }
 
-// setCCHeaders applies the headers the official Command Code CLI sends. Both
-// the generation path and the quota path go through it so the client identity
-// stays identical across every upstream call.
-func setCCHeaders(h http.Header, apiKey string) {
-	h.Set("Authorization", "Bearer "+apiKey)
-	h.Set("x-command-code-version", ccCLIVersion)
-	h.Set("x-cli-environment", ccCLIEnvironment)
-	h.Set("User-Agent", ccUserAgent)
+func isAccountCreditOrPlanError(err *upstreamAPIError) bool {
+	if err == nil {
+		return false
+	}
+	haystack := strings.ToLower(err.Code + " " + err.Message)
+	for _, marker := range []string{
+		"insufficient credits",
+		"premium_credits_exhausted",
+		"model_not_in_plan",
+		"usage_exceeded",
+	} {
+		if strings.Contains(haystack, marker) {
+			return true
+		}
+	}
+	return false
 }
 
-func (c *CCClient) doSend(ctx context.Context, body []byte, apiKey string) (*http.Response, error) {
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.BaseURLValue()+"/alpha/generate", bytes.NewReader(body))
+// setCCHeaders applies the baseline CLI identity headers matching official
+// command-code's buildCommandApiHeaders (used for quota, whoami, and models).
+func setCCHeaders(h http.Header, apiKey string) {
+	h.Set("Authorization", "Bearer "+apiKey)
+	h.Set("User-Agent", ccUserAgent)
+	h.Set("x-command-code-version", ccCLIVersion)
+	h.Set("x-cli-environment", ccCLIEnvironment)
+}
+
+// setCCGenerateHeaders applies the full generation headers matching official
+// command-code's buildCommandAuthHeaders, including the per-conversation
+// x-session-id for sticky routing and prompt caching.
+func setCCGenerateHeaders(h http.Header, apiKey, sessionID string) {
+	setCCHeaders(h, apiKey)
+	h.Set("x-project-slug", ccProjectSlug)
+	h.Set("x-taste-learning", ccTasteLearning)
+	if sessionID != "" {
+		h.Set("x-session-id", sessionID)
+	}
+}
+
+func (c *CCClient) doSend(ctx context.Context, body []byte, apiKey, zdr, sessionID string) (*http.Response, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.BaseURLValue()+"/v1/generate", bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	setCCHeaders(httpReq.Header, apiKey)
+	setCCGenerateHeaders(httpReq.Header, apiKey, sessionID)
+	if zdr != "" {
+		httpReq.Header.Set("X-Cmd-Zdr", zdr)
+	}
 
 	resp, err := c.Client.Do(httpReq)
 	if err != nil {
@@ -355,12 +511,11 @@ func decodeSSEEvent(payload string) (CCStreamEvent, error) {
 }
 
 // ccCLIVersion is reported as x-command-code-version on every upstream request.
-// Command Code does not currently reject stale values (nor a missing header),
-// but the field identifies the client on their side, so keep it close to the
-// command-code release the wire format below was verified against.
-// Last verified against command-code 1.54.2 (/alpha/generate, tool-call and
-// reasoning events, /alpha/whoami, /alpha/billing/* and /alpha/usage/summary).
-const ccCLIVersion = "1.54.2"
+// Keep it aligned with the command-code release the wire format below was
+// verified against.
+// Last verified against command-code 1.95.0 (/v1/generate, tool-call and
+// reasoning events, /v1/whoami, /v1/billing/* and /v1/usage/summary).
+const ccCLIVersion = "1.95.0"
 
 // ccCLIEnvironment mirrors the official CLI's x-cli-environment value.
 const ccCLIEnvironment = "production"
@@ -369,6 +524,92 @@ const ccCLIEnvironment = "production"
 // The upstream keys its request handling off the CLI headers, so staying
 // identical to the real client is safer than advertising ourselves.
 const ccUserAgent = "cli"
+
+// ccProjectSlug and ccTasteLearning match the auth headers sent by
+// command-code's buildCommandAuthHeaders on /v1/generate.
+const (
+	ccProjectSlug   = "workspace"
+	ccTasteLearning = "false"
+)
+
+// deriveSessionID returns a stable per-conversation UUID for x-session-id and
+// body.threadId so multi-turn turns stick to the same cache/routing affinity
+// without colliding across unrelated conversations.
+//
+// Precedence:
+//  1. Explicit X-Session-Id request header (passed through if already a UUID,
+//     otherwise hashed deterministically to a UUID).
+//  2. OpenAI prompt_cache_key field.
+//  3. Stable conversation prefix: (resolved model, system prompt, first user
+//     message). Because the prefix stays constant across turns of the same
+//     conversation, all turns share one UUID while distinct conversations get
+//     distinct UUIDs.
+func deriveSessionID(ctx context.Context, req *ChatRequest, resolvedModel, system string) string {
+	if explicit := strings.TrimSpace(sessionIDFrom(ctx)); explicit != "" {
+		if isUUID(explicit) {
+			return strings.ToLower(explicit)
+		}
+		return deterministicUUID("header", explicit)
+	}
+	if key := strings.TrimSpace(req.PromptCacheKey); key != "" {
+		if isUUID(key) {
+			return strings.ToLower(key)
+		}
+		return deterministicUUID("cache_key", key)
+	}
+	return deterministicUUID("conv", resolvedModel, system, firstConversationSeed(req.Messages))
+}
+
+func firstConversationSeed(msgs []Message) string {
+	var fallback string
+	for _, m := range msgs {
+		if m.Role == "system" || m.Role == "developer" {
+			continue
+		}
+		seed := messageSeed(m)
+		if m.Role == "user" {
+			return seed
+		}
+		if fallback == "" {
+			fallback = seed
+		}
+	}
+	return fallback
+}
+
+func messageSeed(m Message) string {
+	if text, ok := m.Content.TextValue(); ok {
+		return text
+	}
+	var b strings.Builder
+	for _, p := range m.Content.PartsValue() {
+		switch p.Type {
+		case "text":
+			b.WriteString("t:")
+			b.WriteString(p.Text)
+			b.WriteByte('\n')
+		case "image_url":
+			b.WriteString("img:")
+			if p.ImageURL != nil {
+				b.WriteString(p.ImageURL.URL)
+			}
+			b.WriteByte('\n')
+		default:
+			b.WriteString(p.Type)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+// ccPlatform returns the Node.js process.platform string (darwin, linux, win32)
+// that command-code reports in config.environment.
+func ccPlatform() string {
+	if runtime.GOOS == "windows" {
+		return "win32"
+	}
+	return runtime.GOOS
+}
 
 type streamEndKind uint8
 
@@ -493,29 +734,7 @@ func isSSEFieldLine(line string) bool {
 // API expects. It prefers the dynamic modelCatalog (from /provider/v1/models),
 // falling back to inferring the provider prefix from the model name.
 func resolveModelName(model string) string {
-	// already has a provider prefix (contains /), use as-is
-	if strings.Contains(model, "/") {
-		return model
-	}
-
-	// Look up a matching ID in the dynamic catalog (catalog IDs already carry the correct prefix).
-	for _, m := range modelCatalogSnapshot() {
-		if m.ID == model || strings.HasSuffix(m.ID, "/"+model) {
-			return m.ID
-		}
-	}
-
-	// Not found in the catalog; infer the provider from the model name prefix.
-	switch {
-	case strings.HasPrefix(model, "gemini-"):
-		return "google/" + model
-	case strings.HasPrefix(model, "claude-"):
-		return "anthropic/" + model
-	case strings.HasPrefix(model, "gpt-"):
-		return "openai/" + model
-	default:
-		return model
-	}
+	return resolveCanonicalModelID(model)
 }
 
 const (
@@ -523,33 +742,149 @@ const (
 	maximumCCMaxTokens = 200_000
 )
 
+// normalizeReasoningEffort maps OpenAI-style thinking levels onto the values
+// Command Code accepts in params.reasoning_effort. "none" and "minimal" are
+// client spellings of the lowest levels; an empty value is omitted so the
+// upstream model/provider default remains in effect.
+func normalizeReasoningEffort(value string) (string, error) {
+	effort := strings.ToLower(strings.TrimSpace(value))
+	switch effort {
+	case "":
+		return "", nil
+	case "none":
+		return "off", nil
+	case "minimal":
+		return "low", nil
+	case "off", "low", "medium", "high", "xhigh", "max":
+		return effort, nil
+	default:
+		return "", &invalidRequestError{message: fmt.Sprintf(
+			"unsupported reasoning_effort %q (use one of: off, low, medium, high, xhigh, max)",
+			value,
+		)}
+	}
+}
+
+func validateTemperature(temp *float64) error {
+	if temp == nil {
+		return nil
+	}
+	v := *temp
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 2 {
+		return &invalidRequestError{message: fmt.Sprintf("temperature must be between 0 and 2, got %v", v)}
+	}
+	return nil
+}
+
+// applyToolChoice adapts OpenAI tool_choice to Command Code's wire tools list.
+// Command Code /v1/generate does not expose a native tool_choice field, so
+// "none" clears tools, a named function narrows tools to that declaration, and
+// "auto"/"required" keep the full list.
+func applyToolChoice(tools []CCTool, raw json.RawMessage) ([]CCTool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return tools, nil
+	}
+
+	var mode string
+	if err := json.Unmarshal(trimmed, &mode); err == nil {
+		switch strings.ToLower(strings.TrimSpace(mode)) {
+		case "auto", "required":
+			return tools, nil
+		case "none":
+			return []CCTool{}, nil
+		default:
+			return nil, &invalidRequestError{message: fmt.Sprintf("unsupported tool_choice %q (use one of: auto, none, required, or a function object)", mode)}
+		}
+	}
+
+	var obj struct {
+		Type     string `json:"type"`
+		Function *struct {
+			Name string `json:"name"`
+		} `json:"function"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return nil, &invalidRequestError{message: "tool_choice must be a string or object"}
+	}
+	if obj.Type != "function" {
+		return nil, &invalidRequestError{message: fmt.Sprintf("unsupported tool_choice type %q", obj.Type)}
+	}
+	target := strings.TrimSpace(obj.Name)
+	if obj.Function != nil && strings.TrimSpace(obj.Function.Name) != "" {
+		target = strings.TrimSpace(obj.Function.Name)
+	}
+	if target == "" {
+		return nil, &invalidRequestError{message: "tool_choice function requires a non-empty name"}
+	}
+	for _, t := range tools {
+		if t.Name == target {
+			return []CCTool{t}, nil
+		}
+	}
+	return nil, &invalidRequestError{message: fmt.Sprintf("tool_choice references unknown tool %q", target)}
+}
+
 func openAIToCC(req *ChatRequest) (CCRequest, error) {
-	tools := toolsToCC(req.Tools)
+	tools, err := applyToolChoice(toolsToCC(req.Tools), req.ToolChoice)
+	if err != nil {
+		return CCRequest{}, err
+	}
 	msgs, err := messagesToCC(req.Messages)
 	if err != nil {
 		return CCRequest{}, err
 	}
 	system := extractSystem(req.Messages)
+	if err := validateTemperature(req.Temperature); err != nil {
+		return CCRequest{}, err
+	}
+	if req.N != nil && *req.N != 1 {
+		return CCRequest{}, &invalidRequestError{message: fmt.Sprintf("unsupported n=%d (only n=1 is supported)", *req.N)}
+	}
+	effort, err := normalizeReasoningEffort(req.ReasoningEffort)
+	if err != nil {
+		return CCRequest{}, err
+	}
+	resolvedModel := resolveModelName(req.Model)
+	modelInfo, hasModel := lookupModelInfo(resolvedModel)
+	if hasModel && len(modelInfo.ReasoningEfforts) > 0 && effort != "" {
+		supported := false
+		for _, allowed := range modelInfo.ReasoningEfforts {
+			if strings.EqualFold(strings.TrimSpace(allowed), effort) {
+				supported = true
+				break
+			}
+		}
+		if !supported {
+			return CCRequest{}, &invalidRequestError{message: fmt.Sprintf(
+				"reasoning_effort %q is not supported by model %q (supported: %s)",
+				effort, resolvedModel, strings.Join(modelInfo.ReasoningEfforts, ", "),
+			)}
+		}
+	}
 
 	cc := CCRequest{
 		Config: CCConfig{
 			WorkingDir:    "/",
 			Date:          time.Now().Format("2006-01-02"),
-			Environment:   fmt.Sprintf("%s-%s, Go proxy", runtime.GOOS, runtime.GOARCH),
+			Environment:   ccPlatform(),
 			Structure:     []string{},
 			RecentCommits: []any{},
 		},
-		Memory:         "",
-		Taste:          "",
+		Memory:         nil,
+		Taste:          nil,
 		Skills:         nil,
 		PermissionMode: "standard",
 		Params: CCParams{
-			Model:     resolveModelName(req.Model),
-			Messages:  msgs,
-			Tools:     tools,
-			System:    system,
-			MaxTokens: req.OutputTokenBudget(),
-			Stream:    true, // the CC API only supports streaming
+			Model:           resolvedModel,
+			Messages:        msgs,
+			Tools:           tools,
+			System:          system,
+			MaxTokens:       req.OutputTokenBudget(),
+			Stream:          true, // the CC API only supports streaming
+			Temperature:     req.Temperature,
+			ReasoningEffort: effort,
 		},
 	}
 	// command-code's main agent, print mode, and subagents all request 64k
@@ -558,7 +893,11 @@ func openAIToCC(req *ChatRequest) (CCRequest, error) {
 	if cc.Params.MaxTokens <= 0 {
 		cc.Params.MaxTokens = defaultCCMaxTokens
 	}
-	if cc.Params.MaxTokens > maximumCCMaxTokens {
+	if hasModel && modelInfo.MaxOutputTokens > 0 {
+		if cc.Params.MaxTokens > modelInfo.MaxOutputTokens {
+			cc.Params.MaxTokens = modelInfo.MaxOutputTokens
+		}
+	} else if cc.Params.MaxTokens > maximumCCMaxTokens {
 		cc.Params.MaxTokens = maximumCCMaxTokens
 	}
 	return cc, nil
@@ -578,6 +917,13 @@ func extractSystem(msgs []Message) string {
 
 func messagesToCC(msgs []Message) ([]CCMsg, error) {
 	var out []CCMsg
+	var pendingToolImages []CCPart
+	flushToolImages := func() {
+		if len(pendingToolImages) > 0 {
+			out = append(out, CCMsg{Role: "user", Content: pendingToolImages})
+			pendingToolImages = nil
+		}
+	}
 	toolNames := make(map[string]string)
 	for _, m := range msgs {
 		if m.Role == "system" || m.Role == "developer" {
@@ -590,16 +936,26 @@ func messagesToCC(msgs []Message) ([]CCMsg, error) {
 				}
 			}
 		}
-		if m.Role == "tool" && m.Name == "" {
-			m.Name = toolNames[m.ToolCallID]
+		if m.Role == "tool" {
+			if m.Name == "" {
+				m.Name = toolNames[m.ToolCallID]
+			}
+			content, hoisted, err := toolContentToCC(m, len(pendingToolImages))
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, CCMsg{Role: "tool", Content: content})
+			pendingToolImages = append(pendingToolImages, hoisted...)
+			continue
 		}
+		flushToolImages()
 		content, err := contentToCC(m)
 		if err != nil {
 			return nil, err
 		}
-		cc := CCMsg{Role: roleToCC(m.Role), Content: content}
-		out = append(out, cc)
+		out = append(out, CCMsg{Role: roleToCC(m.Role), Content: content})
 	}
+	flushToolImages()
 	return out, nil
 }
 
@@ -612,28 +968,74 @@ func roleToCC(role string) string {
 	}
 }
 
+func imagePartToCC(part ContentPart) (CCPart, error) {
+	if part.ImageURL == nil || part.ImageURL.URL == "" {
+		return CCPart{}, &invalidRequestError{message: "image_url content requires a non-empty url"}
+	}
+	mediaType, data, err := parseDataURL(part.ImageURL.URL)
+	if err != nil {
+		return CCPart{}, &invalidRequestError{message: err.Error()}
+	}
+	return CCPart{
+		Type:     "image",
+		Image:    "data:" + mediaType + ";base64," + data,
+		MimeType: mediaType,
+	}, nil
+}
+
+func toolContentToCC(m Message, imageOffset int) ([]CCPart, []CCPart, error) {
+	if m.ToolCallID == "" {
+		return nil, nil, &invalidRequestError{message: "tool message requires tool_call_id"}
+	}
+	if m.Name == "" {
+		return nil, nil, &invalidRequestError{message: fmt.Sprintf("cannot resolve tool name for tool_call_id %q", m.ToolCallID)}
+	}
+	parts := m.Content.PartsValue()
+	var hoistedImages []CCPart
+	var textBuf strings.Builder
+	wrotePlaceholder := false
+	for _, part := range parts {
+		switch part.Type {
+		case "text":
+			if wrotePlaceholder && part.Text != "" && !strings.HasPrefix(part.Text, "\n") {
+				textBuf.WriteByte('\n')
+			}
+			textBuf.WriteString(part.Text)
+			wrotePlaceholder = false
+		case "image_url":
+			imgPart, err := imagePartToCC(part)
+			if err != nil {
+				return nil, nil, err
+			}
+			hoistedImages = append(hoistedImages, imgPart)
+			if textBuf.Len() > 0 && !strings.HasSuffix(textBuf.String(), "\n") {
+				textBuf.WriteByte('\n')
+			}
+			fmt.Fprintf(&textBuf, "[image %d attached below]", imageOffset+len(hoistedImages))
+			wrotePlaceholder = true
+		default:
+			return nil, nil, &invalidRequestError{message: fmt.Sprintf("unsupported tool result content type %q", part.Type)}
+		}
+	}
+	outputValue := m.Content.PlainText()
+	if len(hoistedImages) > 0 {
+		outputValue = textBuf.String()
+	}
+	return []CCPart{{
+		Type:       "tool-result",
+		ToolCallID: m.ToolCallID,
+		ToolName:   m.Name,
+		Output: &CCOutput{
+			Type:  "text",
+			Value: outputValue,
+		},
+	}}, hoistedImages, nil
+}
+
 func contentToCC(m Message) ([]CCPart, error) {
 	if m.Role == "tool" {
-		if m.ToolCallID == "" {
-			return nil, &invalidRequestError{message: "tool message requires tool_call_id"}
-		}
-		if m.Name == "" {
-			return nil, &invalidRequestError{message: fmt.Sprintf("cannot resolve tool name for tool_call_id %q", m.ToolCallID)}
-		}
-		for _, part := range m.Content.PartsValue() {
-			if part.Type != "text" {
-				return nil, &invalidRequestError{message: fmt.Sprintf("unsupported tool result content type %q", part.Type)}
-			}
-		}
-		return []CCPart{{
-			Type:       "tool-result",
-			ToolCallID: m.ToolCallID,
-			ToolName:   m.Name,
-			Output: &CCOutput{
-				Type:  "text",
-				Value: m.Content.PlainText(),
-			},
-		}}, nil
+		parts, _, err := toolContentToCC(m, 0)
+		return parts, err
 	}
 
 	parts := []CCPart{}
@@ -650,21 +1052,11 @@ func contentToCC(m Message) ([]CCPart, error) {
 				parts = append(parts, CCPart{Type: "text", Text: part.Text})
 			}
 		case "image_url":
-			if part.ImageURL == nil || part.ImageURL.URL == "" {
-				return nil, &invalidRequestError{message: "image_url content requires a non-empty url"}
-			}
-			mediaType, data, err := parseDataURL(part.ImageURL.URL)
+			imgPart, err := imagePartToCC(part)
 			if err != nil {
-				return nil, &invalidRequestError{message: err.Error()}
+				return nil, err
 			}
-			parts = append(parts, CCPart{
-				Type: "image",
-				Source: map[string]any{
-					"type":       "base64",
-					"media_type": mediaType,
-					"data":       data,
-				},
-			})
+			parts = append(parts, imgPart)
 		default:
 			return nil, &invalidRequestError{message: fmt.Sprintf("unsupported message content type %q", part.Type)}
 		}
@@ -730,7 +1122,6 @@ func toolsToCC(tools []Tool) []CCTool {
 			schema = map[string]any{"type": "object", "properties": map[string]any{}}
 		}
 		out = append(out, CCTool{
-			Type:        "function",
 			Name:        t.Function.Name,
 			Description: t.Function.Description,
 			InputSchema: schema,

@@ -3,6 +3,7 @@ package app
 import (
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 
 	"gopkg.in/yaml.v3"
@@ -13,6 +14,12 @@ type AccountConfig struct {
 	Name    string `yaml:"name"`
 	APIKey  string `yaml:"api_key"`
 	Enabled *bool  `yaml:"enabled,omitempty"` // nil means enabled
+	// PauseBelowCredits parks this account while its remaining monthly
+	// balance is at or below this USD amount. Zero disables the guard.
+	PauseBelowCredits float64 `yaml:"pause_below_credits,omitempty"`
+	// ZDR overrides the global ZDR setting for this account ("inherit", "on", "off").
+	// Empty means "inherit".
+	ZDR string `yaml:"zdr,omitempty"`
 }
 
 func (a AccountConfig) IsEnabled() bool {
@@ -29,6 +36,44 @@ type ClientKeyConfig struct {
 
 func (k ClientKeyConfig) IsEnabled() bool {
 	return k.Enabled == nil || *k.Enabled
+}
+
+const (
+	NewModelsExpose = "expose"
+	NewModelsHide   = "hide"
+)
+
+const (
+	ZDRInherit     = "inherit"
+	ZDROn          = "on"
+	ZDROff         = "off"
+	ZDRPassthrough = "passthrough"
+)
+
+func normalizeZDRMode(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", ZDRInherit:
+		return ZDRInherit, true
+	case ZDROn:
+		return ZDROn, true
+	case ZDROff:
+		return ZDROff, true
+	default:
+		return "", false
+	}
+}
+
+func normalizeGlobalZDRMode(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", ZDROff, "false":
+		return ZDROff, true
+	case ZDROn, "true":
+		return ZDROn, true
+	case ZDRPassthrough:
+		return ZDRPassthrough, true
+	default:
+		return "", false
+	}
 }
 
 type Config struct {
@@ -51,14 +96,21 @@ type Config struct {
 		// Accounts on load and cleared on save once accounts exist.
 		APIKey   string          `yaml:"api_key,omitempty"`
 		BaseURL  string          `yaml:"base_url,omitempty"`
+		ZDR      string          `yaml:"zdr,omitempty"`
 		Accounts []AccountConfig `yaml:"accounts,omitempty"`
 	} `yaml:"commandcode"`
 
-	ExcludeModels []string `yaml:"exclude_models"`
-	Debug         bool     `yaml:"-"` // runtime flag, not persisted
+	ExcludeModels    []string `yaml:"exclude_models"`
+	ExposeModels     []string `yaml:"expose_models,omitempty"`
+	NewModelsDefault string   `yaml:"new_models_default,omitempty"`
+	// DisableSessionIdentity stops sending x-session-id and body.threadId to
+	// the upstream. Default false keeps the sticky conversation identity.
+	DisableSessionIdentity bool `yaml:"disable_session_identity,omitempty"`
+	Debug                  bool `yaml:"-"` // runtime flag, not persisted
 
 	// mu guards the fields that the admin API mutates while request handlers
-	// read them (ExcludeModels, CommandCode.BaseURL, AdminPassword).
+	// read them (ExcludeModels, ExposeModels, NewModelsDefault,
+	// DisableSessionIdentity, CommandCode.BaseURL, AdminPassword).
 	mu sync.RWMutex
 }
 
@@ -78,6 +130,128 @@ func (c *Config) SetExcludes(list []string) {
 	c.ExcludeModels = list
 }
 
+func (c *Config) Exposed() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.ExposeModels
+}
+
+func (c *Config) SetExposed(list []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ExposeModels = list
+}
+
+func (c *Config) NewModelsPolicy() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.NewModelsDefault == NewModelsHide {
+		return NewModelsHide
+	}
+	return NewModelsExpose
+}
+
+func (c *Config) SetNewModelsDefault(policy string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if policy == NewModelsHide {
+		c.NewModelsDefault = NewModelsHide
+	} else {
+		c.NewModelsDefault = NewModelsExpose
+	}
+}
+
+// SessionIdentityDisabled reports whether upstream requests should omit
+// x-session-id and body.threadId.
+func (c *Config) SessionIdentityDisabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.DisableSessionIdentity
+}
+
+func (c *Config) SetSessionIdentityDisabled(disabled bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.DisableSessionIdentity = disabled
+}
+
+func (c *Config) IsModelExposed(model string) bool {
+	c.mu.RLock()
+	policy := c.NewModelsDefault
+	excludes := c.ExcludeModels
+	exposed := c.ExposeModels
+	c.mu.RUnlock()
+	if policy == NewModelsHide {
+		return isModelIncluded(model, exposed)
+	}
+	return !isModelExcluded(model, excludes)
+}
+
+// SwitchNewModelsPolicy transitions between "expose" and "hide" while
+// snapshotting the current catalog visibility so existing models keep their
+// exact exposure state.
+func (c *Config) SwitchNewModelsPolicy(target string, catalog []ModelInfo) {
+	if target != NewModelsHide {
+		target = NewModelsExpose
+	}
+	if c.NewModelsPolicy() == target {
+		return
+	}
+	known := make(map[string]bool, len(catalog))
+	for _, m := range catalog {
+		known[m.ID] = true
+	}
+	if target == NewModelsHide {
+		nextExposed := make([]string, 0, len(catalog))
+		seen := make(map[string]bool, len(catalog))
+		for _, m := range catalog {
+			if c.IsModelExposed(m.ID) && !seen[m.ID] {
+				nextExposed = append(nextExposed, m.ID)
+				seen[m.ID] = true
+			}
+		}
+		for _, e := range c.Exposed() {
+			if !known[e] && !seen[e] {
+				nextExposed = append(nextExposed, e)
+				seen[e] = true
+			}
+		}
+		c.mu.Lock()
+		c.ExposeModels = nextExposed
+		c.NewModelsDefault = NewModelsHide
+		c.mu.Unlock()
+		return
+	}
+	nextExcludes := make([]string, 0, len(catalog))
+	seen := make(map[string]bool, len(catalog))
+	for _, m := range catalog {
+		if !c.IsModelExposed(m.ID) && !seen[m.ID] {
+			nextExcludes = append(nextExcludes, m.ID)
+			seen[m.ID] = true
+		}
+	}
+	for _, e := range c.Excludes() {
+		if known[e] || seen[e] {
+			continue
+		}
+		matchesCatalog := false
+		for id := range known {
+			if isModelExcluded(id, []string{e}) {
+				matchesCatalog = true
+				break
+			}
+		}
+		if !matchesCatalog {
+			nextExcludes = append(nextExcludes, e)
+			seen[e] = true
+		}
+	}
+	c.mu.Lock()
+	c.ExcludeModels = nextExcludes
+	c.NewModelsDefault = NewModelsExpose
+	c.mu.Unlock()
+}
+
 func (c *Config) UpstreamBaseURL() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -88,6 +262,29 @@ func (c *Config) SetUpstreamBaseURL(url string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.CommandCode.BaseURL = url
+}
+
+func (c *Config) ZDRMode() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if mode, ok := normalizeGlobalZDRMode(c.CommandCode.ZDR); ok {
+		return mode
+	}
+	return ZDROff
+}
+
+func (c *Config) SetZDRMode(mode string) {
+	norm, ok := normalizeGlobalZDRMode(mode)
+	if !ok {
+		norm = ZDROff
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if norm == ZDROff {
+		c.CommandCode.ZDR = ""
+	} else {
+		c.CommandCode.ZDR = norm
+	}
 }
 
 func (c *Config) adminPassword() string {

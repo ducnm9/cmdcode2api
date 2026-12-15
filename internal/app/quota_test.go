@@ -112,13 +112,13 @@ func TestFetchQuotaSnapshotHappyPath(t *testing.T) {
 		up.record(r)
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/alpha/whoami":
+		case "/v1/whoami":
 			fmt.Fprint(w, `{"user":{"userName":"alice"},"org":{"id":"org_123"}}`)
-		case "/alpha/billing/credits":
+		case "/v1/billing/credits":
 			fmt.Fprint(w, `{"credits":{"monthlyCredits":12.5,"purchasedCredits":3.25,"freeCredits":1.5,"belowThreshold":true,"creditThreshold":5},"windowLimits":{"limited":true,"exceeded":"weekly","fiveHour":{"used":4,"cap":10,"resetAt":1800000000000},"weekly":{"used":25,"cap":20,"resetAt":1800000000}}}`)
-		case "/alpha/billing/subscriptions":
+		case "/v1/billing/subscriptions":
 			fmt.Fprint(w, `{"data":{"planId":"individual-pro-v1","status":"active","currentPeriodEnd":1767225600000,"cancelAtPeriodEnd":true}}`)
-		case "/alpha/usage/summary":
+		case "/v1/usage/summary":
 			fmt.Fprint(w, `{"data":{"totalCount":42,"totalCost":9.5,"averageCost":0.22,"successRate":0.98,"completedCount":40,"failedCount":2,"totalTokensIn":1000,"totalTokensOut":2000,"totalCredits":8.5,"periodBasis":"billing_period"}}`)
 		default:
 			http.NotFound(w, r)
@@ -151,8 +151,10 @@ func TestFetchQuotaSnapshotHappyPath(t *testing.T) {
 	if !snap.Limited || snap.Exceeded != "weekly" {
 		t.Fatalf("limit flags = limited:%v exceeded:%q", snap.Limited, snap.Exceeded)
 	}
+	// The cap is the observed allowance (remaining 12.5 + spend 8.5), not the
+	// plan mapping estimate.
 	if snap.Plan == nil || snap.Plan.PlanID != "individual-pro-v1" || snap.Plan.Name != "Pro" ||
-		snap.Plan.MonthlyCredits == nil || *snap.Plan.MonthlyCredits != 80 ||
+		snap.Plan.MonthlyCredits == nil || *snap.Plan.MonthlyCredits != 21 ||
 		snap.Plan.Status != "active" || !snap.Plan.CancelAtPeriodEnd || snap.Plan.CurrentPeriodEnd == nil {
 		t.Fatalf("plan = %+v", snap.Plan)
 	}
@@ -162,10 +164,10 @@ func TestFetchQuotaSnapshotHappyPath(t *testing.T) {
 	}
 
 	want := []string{
-		"/alpha/whoami",
-		"/alpha/billing/credits",
-		"/alpha/billing/subscriptions?orgId=org_123",
-		"/alpha/usage/summary",
+		"/v1/whoami?limits=1",
+		"/v1/billing/credits?orgId=org_123",
+		"/v1/billing/subscriptions?orgId=org_123",
+		"/v1/usage/summary?orgId=org_123",
 	}
 	if got := up.paths(); !equalStrings(got, want) {
 		t.Fatalf("requested paths = %v, want %v", got, want)
@@ -188,17 +190,55 @@ func TestFetchQuotaSnapshotHappyPath(t *testing.T) {
 	}
 }
 
+func TestFetchQuotaSnapshotKeepsUpstreamWindowCaps(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/billing/credits":
+			fmt.Fprint(w, `{"credits":{"monthlyCredits":60,"planId":"individual-goat"},"windowLimits":{"limited":true,"fiveHour":{"used":5,"cap":14},"weekly":{"used":35,"cap":35,"exceeded":true}}}`)
+		case "/v1/billing/subscriptions":
+			fmt.Fprint(w, `{"data":{"planId":"individual-goat","status":"active"}}`)
+		case "/v1/usage/summary":
+			fmt.Fprint(w, `{"data":{"totalCost":10,"totalCredits":10}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	snap, err := fetchQuotaSnapshot(context.Background(), srv.Client(), srv.URL, "cc-key")
+	if err != nil {
+		t.Fatalf("fetch failed: %v", err)
+	}
+	// The upstream allowance is per-model, so the plan cap must be derived from
+	// remaining + spend instead of a static dollar figure.
+	if snap.Plan == nil || snap.Plan.MonthlyCredits == nil || *snap.Plan.MonthlyCredits != 70 {
+		t.Fatalf("GOAT plan = %+v, want a derived 70 credit allowance", snap.Plan)
+	}
+	// Credit windows come from the upstream untouched.
+	if snap.FiveHour == nil || snap.FiveHour.Cap != 14 {
+		t.Fatalf("GOAT five hour window = %+v, want the upstream cap 14", snap.FiveHour)
+	}
+	if snap.Weekly == nil || snap.Weekly.Cap != 35 || !snap.Weekly.Exceeded {
+		t.Fatalf("GOAT weekly window = %+v, want the upstream cap 35", snap.Weekly)
+	}
+	// The remaining balance is the upstream value; it must not be rewritten.
+	if snap.MonthlyCredits == nil || *snap.MonthlyCredits != 60 {
+		t.Fatalf("GOAT remaining credits = %v, want the upstream 60", snap.MonthlyCredits)
+	}
+}
+
 func TestFetchQuotaSnapshotSnakeCaseAndNested(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/alpha/whoami":
+		case "/v1/whoami":
 			fmt.Fprint(w, `{"data":{"user":{"userName":"bob"},"org":{"id":"org snake"}}}`)
-		case "/alpha/billing/credits":
+		case "/v1/billing/credits":
 			fmt.Fprint(w, `{"data":{"credits":{"monthly_credits":12.5,"purchased_credits":3,"free_credits":1,"below_threshold":true,"credit_threshold":5,"plan_id":"individual-go"},"window_limits":{"five_hour":{"usage":4,"limit":10,"reset_at":"2030-01-02T03:04:05Z"},"weekly":{"usage":1,"cap_credits":20,"exceeded":"true"}}}}`)
-		case "/alpha/billing/subscriptions":
+		case "/v1/billing/subscriptions":
 			fmt.Fprint(w, `{"subscription":{"plan_id":"unknown-plan","status":"trialing","current_period_end":"2030-02-01T00:00:00Z"}}`)
-		case "/alpha/usage/summary":
+		case "/v1/usage/summary":
 			fmt.Fprint(w, `{"total_count":7,"total_cost":0.7,"success_rate":0.5,"completed_count":3,"failed_count":4,"total_tokens_in":5,"total_tokens_out":6,"total_credits":0.3,"period_basis":"month"}`)
 		default:
 			http.NotFound(w, r)
@@ -219,7 +259,9 @@ func TestFetchQuotaSnapshotSnakeCaseAndNested(t *testing.T) {
 	if snap.Weekly == nil || snap.Weekly.Used != 1 || snap.Weekly.Cap != 20 || !snap.Weekly.Exceeded {
 		t.Fatalf("weekly window = %+v", snap.Weekly)
 	}
-	if snap.Plan == nil || snap.Plan.Name != "unknown-plan" || snap.Plan.MonthlyCredits != nil {
+	// Unknown plans still get an observed allowance: remaining 12.5 + spend 0.3.
+	if snap.Plan == nil || snap.Plan.Name != "unknown-plan" || snap.Plan.MonthlyCredits == nil ||
+		*snap.Plan.MonthlyCredits < 12.8-1e-9 || *snap.Plan.MonthlyCredits > 12.8+1e-9 {
 		t.Fatalf("unknown plan = %+v", snap.Plan)
 	}
 	if snap.Plan.CurrentPeriodEnd == nil || snap.Plan.CurrentPeriodEnd.UTC().Year() != 2030 {
@@ -234,7 +276,7 @@ func TestFetchQuotaSnapshotPartialFailureKeepsData(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/alpha/billing/credits":
+		case "/v1/billing/credits":
 			fmt.Fprint(w, `{"credits":{"monthlyCredits":7,"purchasedCredits":2,"freeCredits":0,"planId":"individual-max"},"windowLimits":{"fiveHour":{"used":1,"cap":9}}}`)
 		default:
 			http.Error(w, "boom", http.StatusInternalServerError)
@@ -272,8 +314,8 @@ func TestFetchQuotaSnapshotRejectsKeyWithoutFurtherCalls(t *testing.T) {
 	if _, err := fetchQuotaSnapshot(context.Background(), srv.Client(), srv.URL, "cc-bad"); err == nil {
 		t.Fatal("rejected key must fail")
 	}
-	if got := up.paths(); len(got) != 1 || got[0] != "/alpha/whoami" {
-		t.Fatalf("requests after 403 = %v, want only whoami", got)
+	if got := up.paths(); len(got) != 1 || got[0] != "/v1/whoami?limits=1" {
+		t.Fatalf("requests after 403 = %v, want only whoami?limits=1", got)
 	}
 }
 
@@ -294,9 +336,9 @@ func TestFetchQuotaSnapshotMissingFields(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/alpha/billing/credits":
+		case "/v1/billing/credits":
 			fmt.Fprint(w, `{}`)
-		case "/alpha/usage/summary":
+		case "/v1/usage/summary":
 			fmt.Fprint(w, `{"data":{}}`)
 		default:
 			fmt.Fprint(w, `{}`)
@@ -395,6 +437,109 @@ func TestRefreshAllRefreshesEveryAccount(t *testing.T) {
 		if usage.Quota(acct.ID) == nil {
 			t.Fatalf("account %s missing snapshot", acct.Name)
 		}
+	}
+}
+
+func TestRefreshAllSkipsDisabledAccounts(t *testing.T) {
+	redirectUsageFile(t)
+	up := &quotaTestUpstream{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up.record(r)
+		w.Header().Set("Content-Type", "application/json")
+		writeQuotaFixture(w, r)
+	}))
+	defer srv.Close()
+
+	pool := NewAccountPool(nil)
+	on, err := pool.Add("on", "key-on", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	off, err := pool.Add("off", "key-off", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage := &UsageTracker{}
+	svc := NewQuotaService(NewCCClientWithPool(pool, srv.URL), pool, usage)
+
+	if n := svc.RefreshAll(context.Background()); n != 1 {
+		t.Fatalf("RefreshAll returned %d, want 1", n)
+	}
+	if usage.Quota(on.ID) == nil {
+		t.Fatal("enabled account missing snapshot")
+	}
+	if usage.Quota(off.ID) != nil {
+		t.Fatal("disabled account was refreshed")
+	}
+	up.mu.Lock()
+	auths := append([]string(nil), up.auths...)
+	up.mu.Unlock()
+	if len(auths) == 0 {
+		t.Fatal("enabled account was never queried")
+	}
+	for _, auth := range auths {
+		if auth != "Bearer key-on" {
+			t.Fatalf("unexpected upstream request with %q", auth)
+		}
+	}
+}
+
+func TestRefreshAllWithEveryAccountDisabledQueriesNothing(t *testing.T) {
+	redirectUsageFile(t)
+	up := &quotaTestUpstream{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up.record(r)
+		w.Header().Set("Content-Type", "application/json")
+		writeQuotaFixture(w, r)
+	}))
+	defer srv.Close()
+
+	pool := NewAccountPool(nil)
+	off, err := pool.Add("off", "key-off", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage := &UsageTracker{}
+	svc := NewQuotaService(NewCCClientWithPool(pool, srv.URL), pool, usage)
+
+	if n := svc.RefreshAll(context.Background()); n != 0 {
+		t.Fatalf("RefreshAll returned %d, want 0", n)
+	}
+	if got := up.paths(); len(got) != 0 {
+		t.Fatalf("upstream queried for a disabled account: %v", got)
+	}
+	if usage.Quota(off.ID) != nil {
+		t.Fatal("disabled account received a snapshot")
+	}
+}
+
+func TestRefreshAllKeepsDisabledSnapshotUntouched(t *testing.T) {
+	redirectUsageFile(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		writeQuotaFixture(w, r)
+	}))
+	defer srv.Close()
+
+	pool := NewAccountPool(nil)
+	off, err := pool.Add("off", "key-off", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage := &UsageTracker{}
+	stale := time.Now().Add(-time.Hour)
+	usage.SetQuota(off.ID, &QuotaSnapshot{MonthlyCredits: floatPtr(4), LastChecked: &stale})
+	svc := NewQuotaService(NewCCClientWithPool(pool, srv.URL), pool, usage)
+
+	if n := svc.RefreshAll(context.Background()); n != 0 {
+		t.Fatalf("RefreshAll returned %d, want 0", n)
+	}
+	got := usage.Quota(off.ID)
+	if got == nil || got.LastChecked == nil || !got.LastChecked.Equal(stale) {
+		t.Fatalf("disabled account snapshot was rewritten: %+v", got)
+	}
+	if got.MonthlyCredits == nil || *got.MonthlyCredits != 4 {
+		t.Fatalf("disabled account snapshot changed: %+v", got)
 	}
 }
 
@@ -533,13 +678,13 @@ func (s *quotaUpstreamStub) setFail(v bool) {
 
 func writeQuotaFixture(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
-	case "/alpha/whoami":
+	case "/v1/whoami":
 		fmt.Fprint(w, `{"org":{"id":"org_123"}}`)
-	case "/alpha/billing/credits":
+	case "/v1/billing/credits":
 		fmt.Fprint(w, `{"credits":{"monthlyCredits":12.5,"purchasedCredits":3,"freeCredits":1},"windowLimits":{"fiveHour":{"used":4,"cap":10},"weekly":{"used":25,"cap":20}}}`)
-	case "/alpha/billing/subscriptions":
+	case "/v1/billing/subscriptions":
 		fmt.Fprint(w, `{"data":{"planId":"individual-pro","status":"active","currentPeriodEnd":1767225600000}}`)
-	case "/alpha/usage/summary":
+	case "/v1/usage/summary":
 		fmt.Fprint(w, `{"totalCount":5,"totalCost":1.5,"successRate":1,"totalTokensIn":10,"totalTokensOut":20,"totalCredits":1}`)
 	default:
 		http.NotFound(w, r)
@@ -809,4 +954,145 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func TestQuotaServiceApplyCachedRestoresPause(t *testing.T) {
+	pool := NewAccountPool([]AccountConfig{{Name: "main", APIKey: "cc-key", PauseBelowCredits: 5}})
+	acct := pool.Get(accountID("cc-key"))
+	usage := &UsageTracker{}
+	remaining := 4.0
+	usage.SetQuota(acct.ID, &QuotaSnapshot{MonthlyCredits: &remaining})
+	svc := NewQuotaService(NewCCClientWithPool(pool, "http://127.0.0.1:0"), pool, usage)
+	if acct.Paused() {
+		t.Fatal("account paused before the cached snapshot is applied")
+	}
+	svc.ApplyCached()
+	if !acct.Paused() {
+		t.Fatal("cached snapshot did not restore the pause after restart")
+	}
+	if got := pool.Acquire(); got != nil {
+		t.Fatalf("Acquire() = %v, want nil from the restored pause", got)
+	}
+}
+
+func TestQuotaRefreshPausesBelowThreshold(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/billing/credits":
+			fmt.Fprint(w, `{"credits":{"monthlyCredits":4,"planId":"individual-go"},"windowLimits":{"fiveHour":{"used":1,"cap":10},"weekly":{"used":2,"cap":20}}}`)
+		case "/v1/billing/subscriptions":
+			fmt.Fprint(w, `{"data":{"planId":"individual-go","status":"active"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pool := NewAccountPool([]AccountConfig{{Name: "main", APIKey: "cc-key", PauseBelowCredits: 5}})
+	acct := pool.Get(accountID("cc-key"))
+	svc := NewQuotaService(NewCCClientWithPool(pool, srv.URL), pool, &UsageTracker{})
+
+	snap := svc.RefreshAccount(context.Background(), acct)
+	if snap == nil || snap.MonthlyCredits == nil || *snap.MonthlyCredits != 4 {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+	if !acct.Paused() {
+		t.Fatal("refresh with 4 credits did not pause an account floored at 5")
+	}
+	if got := pool.Acquire(); got != nil {
+		t.Fatalf("Acquire() = %v, want nil while paused", got)
+	}
+}
+
+func TestFetchQuotaSnapshotQueryParamsWithPeriodStartAndDailyWindow(t *testing.T) {
+	up := &quotaTestUpstream{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up.record(r)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/whoami":
+			fmt.Fprint(w, `{"org":{"id":"org_xyz"}}`)
+		case "/v1/billing/credits":
+			fmt.Fprint(w, `{"credits":{"monthlyCredits":50,"planId":"individual-goat"},"windowLimits":{"daily":{"used":12,"cap":12,"exceeded":true,"resetAt":"2030-01-02T00:00:00Z"}}}`)
+		case "/v1/billing/subscriptions":
+			fmt.Fprint(w, `{"data":{"planId":"individual-goat","status":"active","currentPeriodStart":"2026-04-01T00:00:00Z"}}`)
+		case "/v1/usage/summary":
+			fmt.Fprint(w, `{"data":{"totalCount":3,"totalCredits":20}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	snap, err := fetchQuotaSnapshot(context.Background(), srv.Client(), srv.URL, "cc-key")
+	if err != nil {
+		t.Fatalf("fetch failed: %v", err)
+	}
+	if snap.Daily == nil || snap.Daily.Used != 12 || snap.Daily.Cap != 12 || !snap.Daily.Exceeded {
+		t.Fatalf("daily window = %+v", snap.Daily)
+	}
+	if !snap.Blocked() {
+		t.Fatal("expected Blocked() == true when daily window is exceeded")
+	}
+	want := []string{
+		"/v1/whoami?limits=1",
+		"/v1/billing/credits?orgId=org_xyz",
+		"/v1/billing/subscriptions?orgId=org_xyz",
+		"/v1/usage/summary?orgId=org_xyz&since=2026-04-01T00%3A00%3A00Z",
+	}
+	if got := up.paths(); !equalStrings(got, want) {
+		t.Fatalf("requested paths = %v, want %v", got, want)
+	}
+}
+
+func TestQuotaPurchasedAndFreeCreditsPreventFalsePause(t *testing.T) {
+	purchasedOnlySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/billing/credits":
+			fmt.Fprint(w, `{"credits":{"monthlyCredits":0,"purchasedCredits":10,"planId":"individual-go"}}`)
+		case "/v1/billing/subscriptions":
+			fmt.Fprint(w, `{"data":{"planId":"individual-go","status":"active"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer purchasedOnlySrv.Close()
+
+	pool := NewAccountPool([]AccountConfig{{Name: "main", APIKey: "cc-key", PauseBelowCredits: 5}})
+	acct := pool.Get(accountID("cc-key"))
+	usage := &UsageTracker{}
+	svc := NewQuotaService(NewCCClientWithPool(pool, purchasedOnlySrv.URL), pool, usage)
+
+	snap := svc.RefreshAccount(context.Background(), acct)
+	if snap == nil {
+		t.Fatal("expected non-nil snapshot")
+	}
+	if acct.Paused() {
+		t.Fatal("account with 10 purchased credits must not be paused at threshold 5")
+	}
+	if got := svc.Get(acct.ID); got == nil || got.PurchasedCredits == nil || *got.PurchasedCredits != 10 {
+		t.Fatalf("QuotaService.Get = %+v", got)
+	}
+	if (*QuotaService)(nil).Get(acct.ID) != nil {
+		t.Fatal("nil QuotaService.Get should return nil")
+	}
+
+	// ApplyCached with monthly + free credits above threshold must keep account unpaused,
+	// while total <= threshold must pause.
+	m, f := 1.0, 5.0
+	usage.SetQuota(acct.ID, &QuotaSnapshot{MonthlyCredits: &m, FreeCredits: &f})
+	svc.ApplyCached()
+	if acct.Paused() {
+		t.Fatal("total remaining 6 (1 monthly + 5 free) should not pause at threshold 5")
+	}
+
+	p := 2.0
+	fLow := 1.0
+	usage.SetQuota(acct.ID, &QuotaSnapshot{MonthlyCredits: &m, PurchasedCredits: &p, FreeCredits: &fLow})
+	svc.ApplyCached()
+	if !acct.Paused() {
+		t.Fatal("total remaining 4 (1+2+1) should pause at threshold 5")
+	}
 }

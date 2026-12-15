@@ -46,6 +46,59 @@ func TestAccountPoolRoundRobin(t *testing.T) {
 	}
 }
 
+func TestAccountPauseBelowCredits(t *testing.T) {
+	pool := NewAccountPool([]AccountConfig{{Name: "main", APIKey: "key-a", PauseBelowCredits: 5}})
+	acct := pool.Get(accountID("key-a"))
+	if acct == nil {
+		t.Fatal("account missing")
+	}
+
+	// At the floor the account parks: Acquire must skip it.
+	acct.ApplyQuotaThreshold(floatPtr(5))
+	if !acct.Paused() {
+		t.Fatal("account not paused at the threshold")
+	}
+	if got := pool.Acquire(); got != nil {
+		t.Fatalf("Acquire() = %v, want nil for a paused pool", got)
+	}
+	if n := pool.PausedCount(); n != 1 {
+		t.Fatalf("PausedCount() = %d, want 1", n)
+	}
+	view := acct.View()
+	if view.Status != "paused" || !view.Paused || view.PauseBelowCredits != 5 {
+		t.Fatalf("view = %+v, want paused at 5", view)
+	}
+
+	// Recovery above the floor resumes it.
+	acct.ApplyQuotaThreshold(floatPtr(5.01))
+	if acct.Paused() {
+		t.Fatal("account still paused after recovery")
+	}
+	if got := pool.Acquire(); got != acct {
+		t.Fatalf("Acquire() = %v, want the recovered account", got)
+	}
+
+	// Lowering the floor re-evaluates immediately against the last balance.
+	acct.ApplyQuotaThreshold(floatPtr(3))
+	if !acct.Paused() {
+		t.Fatal("account not paused at 3 with a floor of 5")
+	}
+	pool.SetPauseBelowCredits(acct.ID, 2)
+	if acct.Paused() {
+		t.Fatal("lowering the floor did not resume the account")
+	}
+	if got := pool.Config(); len(got) != 1 || got[0].PauseBelowCredits != 2 {
+		t.Fatalf("persisted config = %+v", got)
+	}
+
+	// Zero clears the guard; an unknown balance never pauses on its own.
+	pool.SetPauseBelowCredits(acct.ID, 0)
+	acct.ApplyQuotaThreshold(nil)
+	if acct.Paused() {
+		t.Fatal("account paused with the guard disabled")
+	}
+}
+
 func TestAccountPoolSkipsDisabledAndRateLimited(t *testing.T) {
 	pool := poolWithKeys("key-a", "key-b", "key-c")
 	pool.SetEnabled(accountID("key-a"), false)
@@ -76,7 +129,7 @@ func TestAccountPoolAllLimitedReturnsNil(t *testing.T) {
 }
 
 func TestAccountRecordFailureTracksAuthFailures(t *testing.T) {
-	a := newAccount("x", "key-x", true)
+	a := newAccount("x", "key-x", true, 0)
 	a.RecordFailure(&upstreamAPIError{Status: http.StatusUnauthorized, Message: "bad key"})
 	a.RecordFailure(&upstreamAPIError{Status: http.StatusForbidden, Message: "no"})
 	view := a.View()
@@ -296,7 +349,7 @@ func TestShouldFailoverMatrix(t *testing.T) {
 
 func TestUsageForAccountRecordsSeparately(t *testing.T) {
 	usage := &UsageTracker{}
-	acct := newAccount("main", "key-a", true)
+	acct := newAccount("main", "key-a", true, 0)
 
 	usage.ForAccount(acct).Record(10, 20, 0, 0)
 	usage.ForAccount(acct).Record(1, 2, 3, 0)
@@ -324,7 +377,7 @@ func TestUsageSnapshotPersistsAccounts(t *testing.T) {
 	t.Cleanup(func() { usageFile = oldFile })
 
 	usage := &UsageTracker{}
-	usage.ForAccount(newAccount("main", "key-a", true)).Record(5, 6, 0, 0)
+	usage.ForAccount(newAccount("main", "key-a", true, 0)).Record(5, 6, 0, 0)
 	if err := usage.save(); err != nil {
 		t.Fatal(err)
 	}
@@ -353,5 +406,127 @@ func TestLogRingAfterSequence(t *testing.T) {
 	entries, _ = ring.After(2)
 	if len(entries) != 1 || entries[0].Line != "third line" {
 		t.Fatalf("After(2) = %+v", entries)
+	}
+}
+
+func TestAccountZDRModeRoundTrip(t *testing.T) {
+	pool := NewAccountPool([]AccountConfig{
+		{Name: "a", APIKey: "key-a"},
+		{Name: "b", APIKey: "key-b", ZDR: "ON"},
+		{Name: "c", APIKey: "key-c", ZDR: "off"},
+	})
+	views := pool.Views()
+	if views[0].ZDR != ZDRInherit || views[1].ZDR != ZDROn || views[2].ZDR != ZDROff {
+		t.Fatalf("initial views ZDR = [%s %s %s]", views[0].ZDR, views[1].ZDR, views[2].ZDR)
+	}
+
+	if !pool.SetZDR(accountID("key-a"), ZDROn) {
+		t.Fatal("SetZDR failed for key-a")
+	}
+	if !pool.SetZDR(accountID("key-b"), ZDRInherit) {
+		t.Fatal("SetZDR failed for key-b")
+	}
+
+	cfgList := pool.Config()
+	if cfgList[0].ZDR != ZDROn || cfgList[1].ZDR != "" || cfgList[2].ZDR != ZDROff {
+		t.Fatalf("Config ZDR = [%q %q %q], want [on \"\" off]", cfgList[0].ZDR, cfgList[1].ZDR, cfgList[2].ZDR)
+	}
+}
+
+func TestAccountPoolSkipsDeadAuthAccounts(t *testing.T) {
+	pool := poolWithKeys("key-a", "key-b")
+	dead := pool.Get(accountID("key-a"))
+	for i := 0; i < authErrorThreshold; i++ {
+		dead.RecordFailure(&upstreamAPIError{Status: http.StatusUnauthorized, Message: "bad key"})
+	}
+	if dead.View().Status != "auth_error" {
+		t.Fatalf("status = %q, want auth_error", dead.View().Status)
+	}
+
+	for i := 0; i < 6; i++ {
+		if got := pool.Acquire(); got == nil || got.APIKey != "key-b" {
+			t.Fatalf("Acquire()[%d] = %v, want key-b", i, got)
+		}
+	}
+	order := pool.AcquireOrder("sticky-session")
+	if len(order) != 1 || order[0].APIKey != "key-b" {
+		t.Fatalf("AcquireOrder = %+v, want only key-b", order)
+	}
+
+	// When all accounts have dead auth, both Acquire and AcquireOrder return empty/nil.
+	other := pool.Get(accountID("key-b"))
+	for i := 0; i < authErrorThreshold; i++ {
+		other.RecordFailure(&upstreamAPIError{Status: http.StatusForbidden, Message: "forbidden"})
+	}
+	if got := pool.Acquire(); got != nil {
+		t.Fatalf("Acquire() = %v, want nil when all accounts have auth errors", got)
+	}
+	if order := pool.AcquireOrder("sticky-session"); len(order) != 0 {
+		t.Fatalf("AcquireOrder = %+v, want empty", order)
+	}
+}
+
+func TestAccountPoolSetKeyResetsHealthFields(t *testing.T) {
+	pool := NewAccountPool([]AccountConfig{{Name: "main", APIKey: "old-key", PauseBelowCredits: 5}})
+	oldID := accountID("old-key")
+	acct := pool.Get(oldID)
+
+	for i := 0; i < authErrorThreshold; i++ {
+		acct.RecordFailure(&upstreamAPIError{Status: http.StatusUnauthorized, Message: "revoked"})
+	}
+	acct.RecordFailure(&upstreamAPIError{Status: http.StatusTooManyRequests, RetryAfter: "120", Message: "limited"})
+	acct.ApplyQuotaThreshold(floatPtr(1))
+
+	if !acct.Paused() || !acct.RateLimited(time.Now()) || acct.View().AuthFailures != authErrorThreshold {
+		t.Fatalf("expected unhealthy account before SetKey: %+v", acct.View())
+	}
+
+	newID, err := pool.SetKey(oldID, "brand-new-key")
+	if err != nil {
+		t.Fatalf("SetKey: %v", err)
+	}
+	if newID == oldID {
+		t.Fatal("expected new account ID")
+	}
+
+	view := acct.View()
+	if view.AuthFailures != 0 || view.RateLimited || view.Paused || view.LastError != "" || view.Status != "ok" {
+		t.Fatalf("stale health fields not reset after SetKey: %+v", view)
+	}
+	if got := pool.Acquire(); got == nil || got.ID != newID {
+		t.Fatalf("Acquire() after SetKey = %v, want %s", got, newID)
+	}
+}
+
+func TestRecordFailureParsesRetryAfterHTTPDate(t *testing.T) {
+	a := newAccount("x", "key-date", true, 0)
+	target := time.Now().UTC().Add(45 * time.Second).Truncate(time.Second)
+	a.RecordFailure(&upstreamAPIError{
+		Status:     http.StatusTooManyRequests,
+		RetryAfter: target.Format(http.TimeFormat),
+		Message:    "slow down",
+	})
+
+	a.mu.Lock()
+	until := a.rateLimitedUntil
+	a.mu.Unlock()
+	diff := time.Until(until)
+	if diff < 40*time.Second || diff > 50*time.Second {
+		t.Fatalf("HTTP-date cooldown remaining = %v, want ~45s", diff)
+	}
+
+	// Past HTTP-date falls back to defaultRateLimitCooldown.
+	b := newAccount("y", "key-past", true, 0)
+	past := time.Now().UTC().Add(-10 * time.Second).Format(http.TimeFormat)
+	b.RecordFailure(&upstreamAPIError{
+		Status:     http.StatusTooManyRequests,
+		RetryAfter: past,
+		Message:    "slow down",
+	})
+	b.mu.Lock()
+	bUntil := b.rateLimitedUntil
+	b.mu.Unlock()
+	if bDiff := time.Until(bUntil); bDiff < defaultRateLimitCooldown-5*time.Second {
+		t.Fatalf("past HTTP-date cooldown = %v, want ~%v", bDiff, defaultRateLimitCooldown)
 	}
 }

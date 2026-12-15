@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -11,69 +10,231 @@ import (
 	"time"
 )
 
-// modelRefreshInterval is how often the catalog is re-fetched from the CC API
-// so newly released upstream models appear without a server restart.
-const modelRefreshInterval = 30 * time.Minute
-
-// modelCatalog holds the current upstream model list. It is read by request
-// handlers (/v1/models, admin, resolveModelName) and written by the periodic
-// refresh and account-add paths, so every access goes through catalogMu to
-// stay race-free (CI runs -race).
 var (
-	catalogMu    sync.RWMutex
-	modelCatalog []ModelInfo
+	modelCatalogMu sync.RWMutex
+	modelCatalog   []ModelInfo
+	catalogETag    string
+	catalogBaseURL string
 )
 
-// setModelCatalog replaces the catalog atomically.
-func setModelCatalog(catalog []ModelInfo) {
-	catalogMu.Lock()
-	modelCatalog = catalog
-	catalogMu.Unlock()
+func cloneModelInfo(m ModelInfo) ModelInfo {
+	out := m
+	if m.Aliases != nil {
+		out.Aliases = append([]string(nil), m.Aliases...)
+	}
+	if m.InputModalities != nil {
+		out.InputModalities = append([]string(nil), m.InputModalities...)
+	}
+	if m.ReasoningEfforts != nil {
+		out.ReasoningEfforts = append([]string(nil), m.ReasoningEfforts...)
+	}
+	if m.ZDR != nil {
+		zdr := *m.ZDR
+		out.ZDR = &zdr
+	}
+	if m.MinimumPlan != nil {
+		plan := *m.MinimumPlan
+		out.MinimumPlan = &plan
+	}
+	return out
 }
 
-// modelCatalogSnapshot returns a copy-safe view of the catalog for readers.
-// The returned slice must not be mutated.
-func modelCatalogSnapshot() []ModelInfo {
-	catalogMu.RLock()
-	defer catalogMu.RUnlock()
-	return modelCatalog
+func cloneModelCatalog(models []ModelInfo) []ModelInfo {
+	if models == nil {
+		return nil
+	}
+	out := make([]ModelInfo, len(models))
+	for i, m := range models {
+		out[i] = cloneModelInfo(m)
+	}
+	return out
 }
 
-// modelCatalogLen reports the number of loaded models.
-func modelCatalogLen() int {
-	catalogMu.RLock()
-	defer catalogMu.RUnlock()
-	return len(modelCatalog)
+// getModelCatalog returns a thread-safe copy of the cached model catalog.
+func getModelCatalog() []ModelInfo {
+	modelCatalogMu.RLock()
+	defer modelCatalogMu.RUnlock()
+	return cloneModelCatalog(modelCatalog)
+}
+
+// setModelCatalog replaces the cached model catalog and clears ETag state.
+func setModelCatalog(models []ModelInfo) {
+	modelCatalogMu.Lock()
+	defer modelCatalogMu.Unlock()
+	modelCatalog = cloneModelCatalog(models)
+	catalogETag = ""
+	catalogBaseURL = ""
+}
+
+func updateModelCatalog(models []ModelInfo, etag, baseURL string) {
+	modelCatalogMu.Lock()
+	defer modelCatalogMu.Unlock()
+	modelCatalog = cloneModelCatalog(models)
+	catalogETag = etag
+	catalogBaseURL = baseURL
+}
+
+// lookupModelInfo finds a catalog model by exact ID, alias, or unprefixed /id suffix.
+func lookupModelInfo(id string) (ModelInfo, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ModelInfo{}, false
+	}
+	modelCatalogMu.RLock()
+	defer modelCatalogMu.RUnlock()
+
+	for _, m := range modelCatalog {
+		if m.ID == id {
+			return cloneModelInfo(m), true
+		}
+	}
+	for _, m := range modelCatalog {
+		for _, a := range m.Aliases {
+			if a == id {
+				return cloneModelInfo(m), true
+			}
+		}
+	}
+	if !strings.Contains(id, "/") {
+		suffix := "/" + id
+		for _, m := range modelCatalog {
+			if strings.HasSuffix(m.ID, suffix) {
+				return cloneModelInfo(m), true
+			}
+		}
+		for _, m := range modelCatalog {
+			for _, a := range m.Aliases {
+				if strings.HasSuffix(a, suffix) {
+					return cloneModelInfo(m), true
+				}
+			}
+		}
+	}
+	return ModelInfo{}, false
+}
+
+// resolveCanonicalModelID resolves an ID or alias to its canonical catalog ID,
+// preserving unprefixed catalog IDs and only inferring provider prefixes when
+// the model is absent from the catalog.
+func resolveCanonicalModelID(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	if m, ok := lookupModelInfo(id); ok {
+		return m.ID
+	}
+	if strings.Contains(id, "/") {
+		return id
+	}
+	switch {
+	case strings.HasPrefix(id, "gemini-"):
+		return "google/" + id
+	case strings.HasPrefix(id, "claude-"):
+		return "anthropic/" + id
+	case strings.HasPrefix(id, "gpt-"):
+		return "openai/" + id
+	default:
+		return id
+	}
+}
+
+func modelInfoFromProvider(m CCProviderModel) ModelInfo {
+	out := ModelInfo{
+		ID:               m.ID,
+		Object:           "model",
+		Created:          1700000000,
+		OwnedBy:          "commandcode",
+		ContextWindow:    m.ContextLength,
+		Name:             m.Name,
+		Aliases:          append([]string(nil), m.Aliases...),
+		Hidden:           m.Hidden,
+		MaxOutputTokens:  m.MaxOutputTokens,
+		InputModalities:  append([]string(nil), m.InputModalities...),
+		ReasoningEfforts: append([]string(nil), m.ReasoningEfforts...),
+		Category:         m.Category,
+		MinimumPlanSet:   m.MinimumPlanSet,
+	}
+	if m.ZDR != nil {
+		zdr := *m.ZDR
+		out.ZDR = &zdr
+	}
+	if m.MinimumPlan != nil {
+		plan := *m.MinimumPlan
+		out.MinimumPlan = &plan
+	}
+	return out
+}
+
+func doProviderModelsRequest(client *http.Client, url, apiKey, etag string) (*http.Response, string, error) {
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, url, err
+	}
+	setCCHeaders(req.Header, apiKey)
+	req.Header.Set("Accept", "application/json")
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
+	resp, err := client.Do(req)
+	return resp, url, err
 }
 
 // FetchProviderModels pulls the model list from the CC API and populates the
 // catalog. Failures are logged and leave the previous catalog untouched.
 func FetchProviderModels(baseURL, apiKey string) {
 	if _, err := fetchProviderModels(baseURL, apiKey); err != nil {
-		log.Printf("[WARN] fetch models: %v (keeping current catalog)", err)
+		log.Printf("[WARN] fetch models: %v (using existing catalog)", err)
 	}
 }
 
-// fetchProviderModels fetches and replaces the catalog, returning the loaded
-// count. On any error the catalog is left unchanged so a transient upstream
-// failure never wipes a working list.
+// fetchProviderModels refreshes the catalog and returns the number of loaded
+// models. It prefers /provider/v1/models?view=client with If-None-Match (a 304
+// keeps the current catalog) and falls back to the legacy {object, data: [...]}
+// endpoint. On any error the catalog is left unchanged so a transient upstream
+// failure never wipes a working list. The error is returned (not just logged)
+// so the admin refresh endpoint can report it.
 func fetchProviderModels(baseURL, apiKey string) (int, error) {
-	url := baseURL + "/provider/v1/models"
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return 0, fmt.Errorf("base_url is empty")
+	}
+
+	modelCatalogMu.RLock()
+	etag := ""
+	if catalogBaseURL == base && len(modelCatalog) > 0 {
+		etag = catalogETag
+	}
+	modelCatalogMu.RUnlock()
 
 	client := &http.Client{Timeout: 15 * time.Second}
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return 0, fmt.Errorf("build request failed: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-
-	resp, err := client.Do(req)
+	clientURL := base + "/provider/v1/models?view=client"
+	resp, usedURL, err := doProviderModelsRequest(client, clientURL, apiKey, etag)
 	if err != nil {
 		return 0, fmt.Errorf("request failed: %w", err)
 	}
+
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound {
+		resp.Body.Close()
+		legacyURL := base + "/provider/v1/models"
+		resp, usedURL, err = doProviderModelsRequest(client, legacyURL, apiKey, etag)
+		if err != nil {
+			return 0, fmt.Errorf("fallback request failed: %w", err)
+		}
+	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != 200 {
+	if resp.StatusCode == http.StatusNotModified {
+		modelCatalogMu.Lock()
+		if newETag := strings.TrimSpace(resp.Header.Get("ETag")); newETag != "" && catalogBaseURL == base {
+			catalogETag = newETag
+		}
+		n := len(modelCatalog)
+		modelCatalogMu.Unlock()
+		return n, nil
+	}
+
+	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 
@@ -82,63 +243,39 @@ func fetchProviderModels(baseURL, apiKey string) (int, error) {
 		return 0, fmt.Errorf("decode response failed: %w", err)
 	}
 
-	catalog := make([]ModelInfo, 0, len(list.Data))
-	for _, m := range list.Data {
-		catalog = append(catalog, ModelInfo{
-			ID:            m.ID,
-			Object:        "model",
-			Created:       1700000000,
-			OwnedBy:       "commandcode",
-			ContextWindow: m.ContextLength,
-		})
+	items := list.Items()
+	catalog := make([]ModelInfo, 0, len(items))
+	for _, m := range items {
+		catalog = append(catalog, modelInfoFromProvider(m))
 	}
-	setModelCatalog(catalog)
-	log.Printf("models: %d loaded from %s", len(catalog), url)
+	newETag := strings.TrimSpace(resp.Header.Get("ETag"))
+	updateModelCatalog(catalog, newETag, base)
+	log.Printf("models: %d loaded from %s", len(catalog), usedURL)
 	return len(catalog), nil
 }
 
-// RefreshModels re-fetches the catalog using the pool's primary account,
-// regardless of whether the catalog is already populated. Returns the loaded
-// count on success. It is used by the periodic refresh loop and the admin
-// refresh endpoint.
+// RefreshModels re-fetches the catalog on demand (admin "Refresh models")
+// using the first enabled account, so newly released upstream models appear
+// without waiting for the periodic refresh loop. Returns the loaded count.
 func RefreshModels(baseURL string, pool *AccountPool) (int, error) {
 	if pool == nil {
 		return 0, fmt.Errorf("no account pool")
 	}
-	primary := pool.Primary()
-	if primary == nil {
+	if pool.Len() == 0 {
 		return 0, fmt.Errorf("no accounts configured")
 	}
-	if !primary.Enabled {
+	acct := firstEnabledAccount(pool)
+	if acct == nil {
 		return 0, fmt.Errorf("no enabled accounts")
 	}
-	return fetchProviderModels(baseURL, primary.APIKey)
-}
-
-// RunModelRefresh re-fetches the catalog on a fixed interval until ctx is
-// cancelled. The initial fetch happens at startup elsewhere, so this only runs
-// subsequent refreshes. The base URL is read from cfg on every tick (not
-// captured once) so an admin editing base_url live is honored by the loop,
-// matching the on-demand refresh path.
-func RunModelRefresh(ctx context.Context, cfg *Config, pool *AccountPool) {
-	ticker := time.NewTicker(modelRefreshInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if _, err := RefreshModels(cfg.UpstreamBaseURL(), pool); err != nil {
-				log.Printf("[WARN] periodic model refresh: %v (keeping current catalog)", err)
-			}
-		}
-	}
+	return fetchProviderModels(baseURL, acct.APIKey)
 }
 
 func availableModels() []string {
-	catalog := modelCatalogSnapshot()
-	out := make([]string, 0, len(catalog))
-	for _, model := range catalog {
+	modelCatalogMu.RLock()
+	defer modelCatalogMu.RUnlock()
+	out := make([]string, 0, len(modelCatalog))
+	for _, model := range modelCatalog {
 		out = append(out, model.ID)
 	}
 	return out
@@ -163,6 +300,38 @@ func isModelExcluded(model string, excludes []string) bool {
 			}
 			if strings.HasPrefix(c, e) {
 				return true
+			}
+		}
+	}
+	return false
+}
+
+func isModelIncluded(model string, allowed []string) bool {
+	model = strings.TrimSpace(model)
+	if model == "" || len(allowed) == 0 {
+		return false
+	}
+	resolved := resolveCanonicalModelID(model)
+	info, hasInfo := lookupModelInfo(model)
+	for _, a := range allowed {
+		a = strings.TrimSpace(a)
+		if a == "" {
+			continue
+		}
+		if a == model || a == resolved {
+			return true
+		}
+		if !strings.Contains(a, "/") && (strings.HasSuffix(model, "/"+a) || strings.HasSuffix(resolved, "/"+a)) {
+			return true
+		}
+		if resolved != "" && resolveCanonicalModelID(a) == resolved {
+			return true
+		}
+		if hasInfo {
+			for _, alias := range info.Aliases {
+				if a == alias || (!strings.Contains(a, "/") && strings.HasSuffix(alias, "/"+a)) {
+					return true
+				}
 			}
 		}
 	}

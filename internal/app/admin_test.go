@@ -140,6 +140,52 @@ func TestAdminAccountLifecycle(t *testing.T) {
 		t.Fatal("account still enabled in pool")
 	}
 
+	// Credit-pause threshold via PATCH
+	_, payload = adminRequest(t, srv, "PATCH", "/admin/api/accounts/"+id, "admin-pass-123",
+		map[string]any{"pause_below_credits": 7.5})
+	if payload["pause_below_credits"] != 7.5 {
+		t.Fatalf("patched pause threshold = %v, want 7.5", payload["pause_below_credits"])
+	}
+	if got := pool.Get(id).PauseThreshold(); got != 7.5 {
+		t.Fatalf("pool threshold = %v, want 7.5", got)
+	}
+	saved, err = loadConfig(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.CommandCode.Accounts) != 1 || saved.CommandCode.Accounts[0].PauseBelowCredits != 7.5 {
+		t.Fatalf("persisted threshold = %+v", saved.CommandCode.Accounts)
+	}
+	resp, _ = adminRequest(t, srv, "PATCH", "/admin/api/accounts/"+id, "admin-pass-123",
+		map[string]any{"pause_below_credits": -1})
+	if resp.StatusCode != 400 {
+		t.Fatalf("negative threshold status = %d, want 400", resp.StatusCode)
+	}
+
+	// ZDR override via PATCH
+	resp, payload = adminRequest(t, srv, "PATCH", "/admin/api/accounts/"+id, "admin-pass-123",
+		map[string]any{"zdr": "on"})
+	if resp.StatusCode != 200 || payload["zdr"] != "on" {
+		t.Fatalf("patched zdr = %d %v, want 200 on", resp.StatusCode, payload["zdr"])
+	}
+	saved, err = loadConfig(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.CommandCode.Accounts) != 1 || saved.CommandCode.Accounts[0].ZDR != "on" {
+		t.Fatalf("persisted zdr = %+v", saved.CommandCode.Accounts)
+	}
+	resp, _ = adminRequest(t, srv, "PATCH", "/admin/api/accounts/"+id, "admin-pass-123",
+		map[string]any{"zdr": "invalid"})
+	if resp.StatusCode != 400 {
+		t.Fatalf("invalid zdr status = %d, want 400", resp.StatusCode)
+	}
+	resp, payload = adminRequest(t, srv, "PATCH", "/admin/api/accounts/"+id, "admin-pass-123",
+		map[string]any{"zdr": "inherit"})
+	if resp.StatusCode != 200 || payload["zdr"] != "inherit" {
+		t.Fatalf("reset zdr = %d %v, want 200 inherit", resp.StatusCode, payload["zdr"])
+	}
+
 	// Delete
 	resp, _ = adminRequest(t, srv, "DELETE", "/admin/api/accounts/"+id, "admin-pass-123", nil)
 	if resp.StatusCode != 200 {
@@ -436,5 +482,165 @@ func TestLocalizeQuotaSnapshot(t *testing.T) {
 	// Nil is nil-safe (mirrors usage.Quota returning nil for unknown accounts).
 	if got := localizeQuotaSnapshot(i18n.VI, nil); got != nil {
 		t.Fatalf("nil snapshot = %+v, want nil", got)
+	}
+}
+
+func TestAdminSettingsZDR(t *testing.T) {
+	srv, _, _, cfg, _, _ := newAdminTestEnv(t)
+
+	resp, payload := adminRequest(t, srv, "GET", "/admin/api/settings", "admin-pass-123", nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("GET settings status = %d", resp.StatusCode)
+	}
+	if payload["zdr"] != "off" {
+		t.Fatalf("initial zdr = %v, want off", payload["zdr"])
+	}
+
+	resp, payload = adminRequest(t, srv, "PUT", "/admin/api/settings", "admin-pass-123",
+		map[string]any{"zdr": "on"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("PUT settings status = %d", resp.StatusCode)
+	}
+	settingsMap := payload["settings"].(map[string]any)
+	if settingsMap["zdr"] != "on" {
+		t.Fatalf("updated zdr = %v, want on", settingsMap["zdr"])
+	}
+	if cfg.ZDRMode() != ZDROn {
+		t.Fatalf("cfg.ZDRMode()=%q, want %q", cfg.ZDRMode(), ZDROn)
+	}
+
+	resp, payload = adminRequest(t, srv, "PUT", "/admin/api/settings", "admin-pass-123",
+		map[string]any{"zdr": "passthrough"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("PUT passthrough status = %d", resp.StatusCode)
+	}
+	settingsMap = payload["settings"].(map[string]any)
+	if settingsMap["zdr"] != "passthrough" {
+		t.Fatalf("updated zdr = %v, want passthrough", settingsMap["zdr"])
+	}
+	if cfg.ZDRMode() != ZDRPassthrough {
+		t.Fatalf("cfg.ZDRMode()=%q, want %q", cfg.ZDRMode(), ZDRPassthrough)
+	}
+
+	saved, err := loadConfig(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.ZDRMode() != ZDRPassthrough {
+		t.Fatalf("persisted config zdr = %q, want %q", saved.ZDRMode(), ZDRPassthrough)
+	}
+
+	// Reject invalid zdr value
+	resp, _ = adminRequest(t, srv, "PUT", "/admin/api/settings", "admin-pass-123",
+		map[string]any{"zdr": "invalid"})
+	if resp.StatusCode != 400 {
+		t.Fatalf("invalid zdr status = %d, want 400", resp.StatusCode)
+	}
+
+	// Backward compatibility with legacy boolean YAML (zdr: true -> on)
+	legacyCfg := &Config{}
+	legacyCfg.CommandCode.ZDR = "true"
+	if legacyCfg.ZDRMode() != ZDROn {
+		t.Fatalf("legacy true ZDRMode() = %q, want %q", legacyCfg.ZDRMode(), ZDROn)
+	}
+}
+
+func TestAdminSettingsSessionIdentity(t *testing.T) {
+	srv, _, _, cfg, _, _ := newAdminTestEnv(t)
+
+	resp, payload := adminRequest(t, srv, "GET", "/admin/api/settings", "admin-pass-123", nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("GET settings status = %d", resp.StatusCode)
+	}
+	if got := payload["disable_session_identity"]; got != false {
+		t.Fatalf("initial disable_session_identity = %v, want false", got)
+	}
+
+	resp, payload = adminRequest(t, srv, "PUT", "/admin/api/settings", "admin-pass-123",
+		map[string]any{"disable_session_identity": true})
+	if resp.StatusCode != 200 {
+		t.Fatalf("PUT settings status = %d", resp.StatusCode)
+	}
+	settingsMap := payload["settings"].(map[string]any)
+	if got := settingsMap["disable_session_identity"]; got != true {
+		t.Fatalf("updated disable_session_identity = %v, want true", got)
+	}
+	if !cfg.SessionIdentityDisabled() {
+		t.Fatal("cfg.SessionIdentityDisabled() = false, want true")
+	}
+
+	saved, err := loadConfig(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !saved.SessionIdentityDisabled() {
+		t.Fatal("persisted disable_session_identity = false, want true")
+	}
+
+	resp, payload = adminRequest(t, srv, "PUT", "/admin/api/settings", "admin-pass-123",
+		map[string]any{"disable_session_identity": false})
+	if resp.StatusCode != 200 {
+		t.Fatalf("PUT disable false status = %d", resp.StatusCode)
+	}
+	settingsMap = payload["settings"].(map[string]any)
+	if got := settingsMap["disable_session_identity"]; got != false {
+		t.Fatalf("disable_session_identity after disabling = %v, want false", got)
+	}
+	if cfg.SessionIdentityDisabled() {
+		t.Fatal("cfg.SessionIdentityDisabled() = true, want false")
+	}
+}
+
+func TestAdminAccountsIncludesAvailableModels(t *testing.T) {
+	srv, pool, _, _, usage, _ := newAdminTestEnv(t)
+
+	setModelCatalog([]ModelInfo{
+		{ID: "deepseek/deepseek-v4-flash", Category: "opensource"},
+		{ID: "anthropic/claude-sonnet-4-6", Category: "premium"},
+		{ID: "internal/hidden", Category: "opensource", Hidden: true},
+	})
+	t.Cleanup(func() { setModelCatalog(nil) })
+
+	goAcct, _ := pool.Add("go-acct", "cc-go-1", true)
+	proAcct, _ := pool.Add("pro-acct", "cc-pro-1", true)
+	usage.SetQuota(goAcct.ID, &QuotaSnapshot{Plan: &QuotaPlan{PlanID: "individual-go"}})
+	usage.SetQuota(proAcct.ID, &QuotaSnapshot{Plan: &QuotaPlan{PlanID: "individual-pro"}})
+
+	resp, payload := adminRequest(t, srv, "GET", "/admin/api/accounts", "admin-pass-123", nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("GET /admin/api/accounts status = %d", resp.StatusCode)
+	}
+	accounts := payload["accounts"].([]any)
+	byName := map[string]map[string]any{}
+	for _, raw := range accounts {
+		a := raw.(map[string]any)
+		byName[a["name"].(string)] = a
+	}
+
+	goView := byName["go-acct"]
+	if int(goView["available_model_count"].(float64)) != 1 {
+		t.Fatalf("go available_model_count = %v, want 1", goView["available_model_count"])
+	}
+	goModels := goView["available_models"].([]any)
+	if len(goModels) != 1 || goModels[0] != "deepseek/deepseek-v4-flash" {
+		t.Fatalf("go available_models = %v, want [deepseek/deepseek-v4-flash]", goModels)
+	}
+
+	proView := byName["pro-acct"]
+	if int(proView["available_model_count"].(float64)) != 2 {
+		t.Fatalf("pro available_model_count = %v, want 2", proView["available_model_count"])
+	}
+
+	// Single-account PATCH response also includes available_models and available_model_count.
+	resp, patchPayload := adminRequest(t, srv, "PATCH", "/admin/api/accounts/"+goAcct.ID, "admin-pass-123",
+		map[string]any{"name": "go-renamed"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("PATCH status = %d", resp.StatusCode)
+	}
+	if int(patchPayload["available_model_count"].(float64)) != 1 {
+		t.Fatalf("patch available_model_count = %v, want 1", patchPayload["available_model_count"])
+	}
+	if len(patchPayload["available_models"].([]any)) != 1 {
+		t.Fatalf("patch available_models = %v, want len 1", patchPayload["available_models"])
 	}
 }

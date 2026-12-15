@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// Command Code exposes quota data through its undocumented /alpha/* endpoints.
+// Command Code exposes quota data through its /v1/* endpoints.
 // Every shape below tolerates the field drift documented by the community
 // commandcode-usage project: camelCase or snake_case keys, epoch seconds,
 // epoch milliseconds, or ISO timestamps, and either a flat response or one
@@ -36,9 +36,10 @@ type QuotaWindow struct {
 }
 
 // QuotaPlan is the account's subscription and billing period. MonthlyCredits is
-// the plan's estimated monthly cap: the API exposes no monthly window object,
-// so the cap is derived from the plan mapping and is nil for unknown plans,
-// in which case the UI falls back to balance-only display.
+// the plan's allowance for the model in use: the API exposes no monthly window
+// object, so it is derived from the remaining balance plus the billing-period
+// spend, falling back to the plan mapping estimate only when the usage
+// aggregate is unavailable. When nil the UI falls back to balance-only display.
 type QuotaPlan struct {
 	PlanID             string     `json:"plan_id,omitempty"`
 	Name               string     `json:"name,omitempty"`
@@ -50,7 +51,7 @@ type QuotaPlan struct {
 	PendingPhase       string     `json:"pending_phase,omitempty"`
 }
 
-// QuotaUsage is the billing-period aggregate from /alpha/usage/summary.
+// QuotaUsage is the billing-period aggregate from /v1/usage/summary.
 type QuotaUsage struct {
 	TotalCount     int64    `json:"total_count"`
 	TotalCost      float64  `json:"total_cost"`
@@ -73,6 +74,7 @@ type QuotaSnapshot struct {
 	PurchasedCredits *float64     `json:"purchased_credits,omitempty"`
 	FreeCredits      *float64     `json:"free_credits,omitempty"`
 	FiveHour         *QuotaWindow `json:"five_hour,omitempty"`
+	Daily            *QuotaWindow `json:"daily,omitempty"`
 	Weekly           *QuotaWindow `json:"weekly,omitempty"`
 	Limited          bool         `json:"limited,omitempty"`
 	Exceeded         string       `json:"exceeded,omitempty"`
@@ -94,11 +96,40 @@ func (q *QuotaSnapshot) Blocked() bool {
 	if q.Exceeded != "" {
 		return true
 	}
-	return (q.FiveHour != nil && q.FiveHour.Exceeded) || (q.Weekly != nil && q.Weekly.Exceeded)
+	return (q.FiveHour != nil && q.FiveHour.Exceeded) ||
+		(q.Daily != nil && q.Daily.Exceeded) ||
+		(q.Weekly != nil && q.Weekly.Exceeded)
+}
+
+// TotalRemainingCredits returns MonthlyCredits + PurchasedCredits + FreeCredits,
+// treating nil components as 0 when at least one balance is present, or nil if
+// all three balances are unknown.
+func (q *QuotaSnapshot) TotalRemainingCredits() *float64 {
+	if q == nil {
+		return nil
+	}
+	if q.MonthlyCredits == nil && q.PurchasedCredits == nil && q.FreeCredits == nil {
+		return nil
+	}
+	var total float64
+	if q.MonthlyCredits != nil {
+		total += *q.MonthlyCredits
+	}
+	if q.PurchasedCredits != nil {
+		total += *q.PurchasedCredits
+	}
+	if q.FreeCredits != nil {
+		total += *q.FreeCredits
+	}
+	return &total
 }
 
 // ====== plan mapping ======
 
+// planSpec is the fallback plan metadata used when the upstream balance or
+// usage aggregates are unavailable. MonthlyCredits is only an estimate: the
+// real allowance is derived from the upstream remaining balance plus the
+// billing-period spend, because it varies with the model in use.
 type planSpec struct {
 	Name           string
 	MonthlyCredits float64
@@ -313,6 +344,23 @@ func buildQuotaPlan(planID string, data map[string]any) *QuotaPlan {
 	return plan
 }
 
+// applyPlanAllowance replaces the plan's static estimate with the allowance
+// actually observed by the upstream: monthlyCredits is the remaining balance,
+// so remaining plus billing-period spend is the allowance for the model in use.
+// GOAT reports 14/35 credit windows on a $70-allowance model and the same
+// windows scaled up on a $100-allowance model, so a hardcoded dollar cap would
+// misreport one of them. Without usage data the estimate is kept.
+func applyPlanAllowance(snap *QuotaSnapshot) {
+	if snap == nil || snap.Plan == nil || snap.MonthlyCredits == nil || snap.Usage == nil {
+		return
+	}
+	allowance := *snap.MonthlyCredits + snap.Usage.TotalCredits
+	if allowance <= 0 {
+		return
+	}
+	snap.Plan.MonthlyCredits = &allowance
+}
+
 func parseQuotaUsage(raw map[string]any) *QuotaUsage {
 	if raw == nil {
 		return nil
@@ -333,7 +381,7 @@ func parseQuotaUsage(raw map[string]any) *QuotaUsage {
 
 func snapshotHasData(q *QuotaSnapshot) bool {
 	return q.MonthlyCredits != nil || q.PurchasedCredits != nil || q.FreeCredits != nil ||
-		q.FiveHour != nil || q.Weekly != nil || q.Plan != nil || q.Usage != nil
+		q.FiveHour != nil || q.Daily != nil || q.Weekly != nil || q.Plan != nil || q.Usage != nil
 }
 
 // ====== upstream queries ======
@@ -389,7 +437,7 @@ func quotaKeyRejected(err error) bool {
 	return false
 }
 
-// fetchQuotaSnapshot queries the undocumented /alpha endpoints for one key.
+// fetchQuotaSnapshot queries the /v1 quota endpoints for one key.
 // Partial failures are recorded in the snapshot's Failures and the successful
 // parts are kept; the query only fails when the key is rejected or no endpoint
 // returned usable data.
@@ -400,7 +448,7 @@ func fetchQuotaSnapshot(ctx context.Context, client *http.Client, baseURL, apiKe
 
 	// 1. whoami → org id for the subscriptions query.
 	orgID := ""
-	if who, err := quotaGet(ctx, client, base+"/alpha/whoami", apiKey); err != nil {
+	if who, err := quotaGet(ctx, client, base+"/v1/whoami?limits=1", apiKey); err != nil {
 		if quotaKeyRejected(err) {
 			return nil, fmt.Errorf("API key rejected: %v", err)
 		}
@@ -415,7 +463,11 @@ func fetchQuotaSnapshot(ctx context.Context, client *http.Client, baseURL, apiKe
 
 	// 2. billing/credits → balances + rolling windows.
 	planIDFallback := ""
-	if creditsResp, err := quotaGet(ctx, client, base+"/alpha/billing/credits", apiKey); err != nil {
+	creditsURL := base + "/v1/billing/credits"
+	if orgID != "" {
+		creditsURL += "?orgId=" + url.QueryEscape(orgID)
+	}
+	if creditsResp, err := quotaGet(ctx, client, creditsURL, apiKey); err != nil {
 		failures = append(failures, "billing/credits: "+err.Error())
 	} else {
 		root := creditsResp
@@ -442,12 +494,13 @@ func fetchQuotaSnapshot(ctx context.Context, client *http.Client, baseURL, apiKe
 			snap.Limited = boolField(windows, "limited")
 			snap.Exceeded = strField(windows, "exceeded")
 			snap.FiveHour = parseQuotaWindow(mapField(windows, "fiveHour", "five_hour", "rolling5h", "5h"))
+			snap.Daily = parseQuotaWindow(mapField(windows, "daily", "day"))
 			snap.Weekly = parseQuotaWindow(mapField(windows, "weekly", "week"))
 		}
 	}
 
 	// 3. billing/subscriptions → plan + billing period.
-	subURL := base + "/alpha/billing/subscriptions"
+	subURL := base + "/v1/billing/subscriptions"
 	if orgID != "" {
 		subURL += "?orgId=" + url.QueryEscape(orgID)
 	}
@@ -471,7 +524,18 @@ func fetchQuotaSnapshot(ctx context.Context, client *http.Client, baseURL, apiKe
 	}
 
 	// 4. usage/summary → billing-period aggregates.
-	if usageResp, err := quotaGet(ctx, client, base+"/alpha/usage/summary", apiKey); err != nil {
+	summaryParams := url.Values{}
+	if orgID != "" {
+		summaryParams.Set("orgId", orgID)
+	}
+	if snap.Plan != nil && snap.Plan.CurrentPeriodStart != nil {
+		summaryParams.Set("since", snap.Plan.CurrentPeriodStart.UTC().Format(time.RFC3339))
+	}
+	summaryURL := base + "/v1/usage/summary"
+	if encoded := summaryParams.Encode(); encoded != "" {
+		summaryURL += "?" + encoded
+	}
+	if usageResp, err := quotaGet(ctx, client, summaryURL, apiKey); err != nil {
 		failures = append(failures, "usage/summary: "+err.Error())
 	} else {
 		root := usageResp
@@ -480,6 +544,7 @@ func fetchQuotaSnapshot(ctx context.Context, client *http.Client, baseURL, apiKe
 		}
 		snap.Usage = parseQuotaUsage(root)
 	}
+	applyPlanAllowance(snap)
 
 	if len(failures) > 0 {
 		snap.Failures = failures
@@ -546,8 +611,17 @@ func (s *QuotaService) RefreshAccount(ctx context.Context, acct *Account) *Quota
 	snap.LastChecked = &now
 	snap.LastError = ""
 	s.usage.SetQuota(acct.ID, snap)
+	acct.ApplyQuotaThreshold(snap.TotalRemainingCredits())
 	s.persist()
 	return snap
+}
+
+// Get returns the cached quota snapshot for accountID, or nil if unavailable.
+func (s *QuotaService) Get(accountID string) *QuotaSnapshot {
+	if s == nil || s.usage == nil {
+		return nil
+	}
+	return s.usage.Quota(accountID)
 }
 
 // cloneForQuotaError copies a cached snapshot and stamps it with a failed
@@ -564,6 +638,20 @@ func cloneForQuotaError(prev *QuotaSnapshot, message string, at time.Time) *Quot
 	return &snap
 }
 
+// ApplyCached seeds the pause state from persisted snapshots. Without it a
+// restart would route to accounts that were already parked until the first
+// refresh completes.
+func (s *QuotaService) ApplyCached() {
+	if s == nil {
+		return
+	}
+	for _, acct := range s.pool.List() {
+		if snap := s.usage.Quota(acct.ID); snap != nil {
+			acct.ApplyQuotaThreshold(snap.TotalRemainingCredits())
+		}
+	}
+}
+
 // RefreshAsync refreshes one account without blocking the caller.
 func (s *QuotaService) RefreshAsync(acct *Account) {
 	if s == nil || acct == nil {
@@ -576,11 +664,20 @@ func (s *QuotaService) RefreshAsync(acct *Account) {
 	}()
 }
 
-// RefreshAll refreshes every account, at most quotaRefreshWorkers in flight.
+// RefreshAll refreshes every enabled account, at most quotaRefreshWorkers in
+// flight, and returns how many accounts were refreshed. Disabled accounts are
+// skipped: they do not participate in routing and must not spend upstream
+// quota requests. Admin-triggered refreshes use RefreshAllAsync, which still
+// covers every account.
 func (s *QuotaService) RefreshAll(ctx context.Context) int {
-	accounts := s.pool.List()
+	var enabled []*Account
+	for _, acct := range s.pool.List() {
+		if acct.Enabled {
+			enabled = append(enabled, acct)
+		}
+	}
 	var wg sync.WaitGroup
-	for _, acct := range accounts {
+	for _, acct := range enabled {
 		wg.Add(1)
 		go func(a *Account) {
 			defer wg.Done()
@@ -588,7 +685,7 @@ func (s *QuotaService) RefreshAll(ctx context.Context) int {
 		}(acct)
 	}
 	wg.Wait()
-	return len(accounts)
+	return len(enabled)
 }
 
 // RefreshAllAsync queues a background refresh for every account and returns

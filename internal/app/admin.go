@@ -25,7 +25,7 @@ func registerAdminRoutes(mux *http.ServeMux, cc *CCClient, pool *AccountPool, ke
 	mux.HandleFunc("POST /admin/api/accounts/{id}/quota/refresh", handleAdminAccountQuotaRefresh(pool, usage, quotas))
 	mux.HandleFunc("POST /admin/api/accounts/{id}/test", handleAdminAccountTest(pool, cc))
 	mux.HandleFunc("POST /admin/api/quotas/refresh", handleAdminQuotaRefreshAll(pool, usage, quotas))
-	mux.HandleFunc("GET /admin/api/models", handleAdminModelsGet(cfg))
+	mux.HandleFunc("GET /admin/api/models", handleAdminModelsGet(cfg, pool, quotas))
 	mux.HandleFunc("PUT /admin/api/models", handleAdminModelsPut(cfg))
 	mux.HandleFunc("POST /admin/api/models/refresh", handleAdminModelsRefresh(cfg, pool))
 	mux.HandleFunc("GET /admin/api/keys", handleAdminKeysList(keys, usage))
@@ -66,7 +66,47 @@ func subtleConstantTimeEqual(a, b string) bool {
 type adminAccount struct {
 	AccountView
 	UsageSnapshotEntry
-	Quota *QuotaSnapshot `json:"quota,omitempty"`
+	Quota               *QuotaSnapshot `json:"quota,omitempty"`
+	Boosted             *BoostedView   `json:"boosted,omitempty"`
+	AvailableModels     []string       `json:"available_models"`
+	AvailableModelCount int            `json:"available_model_count"`
+}
+
+func poolAllowedModels(pool *AccountPool, quota *QuotaService, catalog []ModelInfo) map[string]bool {
+	if pool == nil || quota == nil || quota.usage == nil {
+		return nil
+	}
+	var snaps []*QuotaSnapshot
+	for _, a := range pool.List() {
+		if a.Enabled {
+			snaps = append(snaps, quota.usage.Quota(a.ID))
+		}
+	}
+	return PoolIntersectModels(snaps, catalog)
+}
+
+// handleModelsWithPool serves /v1/models filtered by catalog hidden flags,
+// config exposure rules, and the enabled-account plan intersection.
+func handleModelsWithPool(cfg *Config, pool *AccountPool, quota *QuotaService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		catalog := getModelCatalog()
+		allowed := poolAllowedModels(pool, quota, catalog)
+		filtered := make([]ModelInfo, 0, len(catalog))
+		for _, m := range catalog {
+			if m.Hidden {
+				continue
+			}
+			if cfg != nil && !cfg.IsModelExposed(m.ID) {
+				continue
+			}
+			if allowed != nil && !allowed[m.ID] {
+				continue
+			}
+			filtered = append(filtered, m)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(ModelList{Object: "list", Data: filtered})
+	}
 }
 
 // localizeQuotaSnapshot returns a shallow copy of snap with the user-facing
@@ -90,15 +130,27 @@ func localizeQuotaSnapshot(lang i18n.Lang, snap *QuotaSnapshot) *QuotaSnapshot {
 	return &out
 }
 
+func buildAdminAccount(v AccountView, usage *UsageTracker, lang i18n.Lang, catalog []ModelInfo) adminAccount {
+	rawSnap := usage.Quota(v.ID)
+	snap := localizeQuotaSnapshot(lang, rawSnap)
+	avail := AccountAvailableModels(rawSnap, catalog)
+	return adminAccount{
+		AccountView:         v,
+		UsageSnapshotEntry:  usage.AccountUsage(v.ID),
+		Quota:               snap,
+		Boosted:             BoostedFor(snap),
+		AvailableModels:     avail,
+		AvailableModelCount: len(avail),
+	}
+}
+
 func adminAccountViews(pool *AccountPool, usage *UsageTracker, r *http.Request) []adminAccount {
 	views := pool.Views()
+	lang := i18n.FromRequest(r)
+	catalog := getModelCatalog()
 	out := make([]adminAccount, 0, len(views))
 	for _, v := range views {
-		out = append(out, adminAccount{
-			AccountView:        v,
-			UsageSnapshotEntry: usage.AccountUsage(v.ID),
-			Quota:              localizeQuotaSnapshot(i18n.FromRequest(r), usage.Quota(v.ID)),
-		})
+		out = append(out, buildAdminAccount(v, usage, lang, catalog))
 	}
 	return out
 }
@@ -107,11 +159,11 @@ func handleAdminOverview(cfg *Config, pool *AccountPool, keys *ClientKeyPool, us
 	return func(w http.ResponseWriter, r *http.Request) {
 		total, enabled, rateLimited := pool.Stats()
 		keyTotal, keyEnabled := keys.Stats()
-		catalog := modelCatalogSnapshot()
+		catalog := getModelCatalog()
 		loaded := len(catalog)
 		available := 0
 		for _, m := range catalog {
-			if !isModelExcluded(m.ID, cfg.Excludes()) {
+			if cfg.IsModelExposed(m.ID) {
 				available++
 			}
 		}
@@ -222,14 +274,14 @@ func handleAdminAccountAdd(pool *AccountPool, cfg *Config, usage *UsageTracker, 
 		}
 		// Started without accounts? The model catalog is empty then; fetch it
 		// now so /v1/models and the Models tab fill in immediately.
-		if modelCatalogLen() == 0 && acct.Enabled {
+		if len(getModelCatalog()) == 0 && acct.Enabled {
 			FetchProviderModels(cfg.UpstreamBaseURL(), acct.APIKey)
 		}
 		// The first quota query runs in the background so adding an account
 		// stays fast; the UI picks the snapshot up on its next poll.
 		quotas.RefreshAsync(acct)
 		log.Printf("account %q added via webui", acct.Name)
-		writeAdminJSON(w, 201, adminAccount{AccountView: acct.View(), UsageSnapshotEntry: usage.AccountUsage(acct.ID), Quota: usage.Quota(acct.ID)})
+		writeAdminJSON(w, 201, buildAdminAccount(acct.View(), usage, i18n.FromRequest(r), getModelCatalog()))
 	}
 }
 
@@ -237,13 +289,36 @@ func handleAdminAccountPatch(pool *AccountPool, cfg *Config, usage *UsageTracker
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		var body struct {
-			Enabled *bool   `json:"enabled"`
-			Name    *string `json:"name"`
-			APIKey  *string `json:"api_key"`
+			Enabled           *bool    `json:"enabled"`
+			Name              *string  `json:"name"`
+			APIKey            *string  `json:"api_key"`
+			PauseBelowCredits *float64 `json:"pause_below_credits"`
+			ZDR               *string  `json:"zdr"`
 		}
 		if err := decodeJSONBody(w, r, &body); err != nil {
 			writeAdminError(w, r, 400, err.Error())
 			return
+		}
+		if body.PauseBelowCredits != nil {
+			if *body.PauseBelowCredits < 0 {
+				writeAdminError(w, r, 400, "pause_below_credits cannot be negative")
+				return
+			}
+			if !pool.SetPauseBelowCredits(id, *body.PauseBelowCredits) {
+				writeAdminError(w, r, 404, "account not found")
+				return
+			}
+		}
+		if body.ZDR != nil {
+			mode, ok := normalizeZDRMode(*body.ZDR)
+			if !ok {
+				writeAdminError(w, r, 400, "zdr must be \"inherit\", \"on\", or \"off\"")
+				return
+			}
+			if !pool.SetZDR(id, mode) {
+				writeAdminError(w, r, 404, "account not found")
+				return
+			}
 		}
 		if body.Enabled != nil && !pool.SetEnabled(id, *body.Enabled) {
 			writeAdminError(w, r, 404, "account not found")
@@ -277,7 +352,7 @@ func handleAdminAccountPatch(pool *AccountPool, cfg *Config, usage *UsageTracker
 		if keyChanged && quotas != nil {
 			quotas.RefreshAsync(acct)
 		}
-		writeAdminJSON(w, 200, adminAccount{AccountView: acct.View(), UsageSnapshotEntry: usage.AccountUsage(id), Quota: usage.Quota(id)})
+		writeAdminJSON(w, 200, buildAdminAccount(acct.View(), usage, i18n.FromRequest(r), getModelCatalog()))
 	}
 }
 
@@ -311,7 +386,7 @@ func handleAdminAccountQuotaRefresh(pool *AccountPool, usage *UsageTracker, quot
 			return
 		}
 		quotas.RefreshAccount(r.Context(), acct)
-		writeAdminJSON(w, 200, adminAccount{AccountView: acct.View(), UsageSnapshotEntry: usage.AccountUsage(acct.ID), Quota: localizeQuotaSnapshot(i18n.FromRequest(r), usage.Quota(acct.ID))})
+		writeAdminJSON(w, 200, buildAdminAccount(acct.View(), usage, i18n.FromRequest(r), getModelCatalog()))
 	}
 }
 
@@ -349,27 +424,67 @@ func handleAdminQuotaRefreshAll(pool *AccountPool, usage *UsageTracker, quotas *
 // ====== model exposure ======
 
 type adminModel struct {
-	ID      string `json:"id"`
-	Exposed bool   `json:"exposed"`
+	ID                 string `json:"id"`
+	Exposed            bool   `json:"exposed"`
+	Category           string `json:"category,omitempty"`
+	MinimumPlan        string `json:"minimum_plan,omitempty"`
+	MaxOutputTokens    int    `json:"max_output_tokens,omitempty"`
+	Vision             bool   `json:"vision"`
+	Thinking           bool   `json:"thinking"`
+	ZDR                *bool  `json:"zdr,omitempty"`
+	Hidden             bool   `json:"hidden"`
+	InPlanIntersection bool   `json:"in_plan_intersection"`
+}
+
+func hasVision(m ModelInfo) bool {
+	for _, mod := range m.InputModalities {
+		if strings.EqualFold(strings.TrimSpace(mod), "image") {
+			return true
+		}
+	}
+	return false
 }
 
 // handleAdminModelsGet lists every loaded upstream model together with its
-// exposure state (exposed = not matching exclude_models).
-func handleAdminModelsGet(cfg *Config) http.HandlerFunc {
+// exposure state, catalog capabilities, and pool plan intersection status.
+func handleAdminModelsGet(cfg *Config, pool *AccountPool, quota *QuotaService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		excludes := cfg.Excludes()
-		catalog := modelCatalogSnapshot()
+		catalog := getModelCatalog()
+		allowed := poolAllowedModels(pool, quota, catalog)
 		models := make([]adminModel, 0, len(catalog))
 		for _, m := range catalog {
-			models = append(models, adminModel{ID: m.ID, Exposed: !isModelExcluded(m.ID, excludes)})
+			var zdr *bool
+			if m.ZDR != nil {
+				v := *m.ZDR
+				zdr = &v
+			}
+			models = append(models, adminModel{
+				ID:                 m.ID,
+				Exposed:            cfg.IsModelExposed(m.ID),
+				Category:           m.Category,
+				MinimumPlan:        ModelMinimumPlanLabel(m),
+				MaxOutputTokens:    m.MaxOutputTokens,
+				Vision:             hasVision(m),
+				Thinking:           len(m.ReasoningEfforts) > 0,
+				ZDR:                zdr,
+				Hidden:             m.Hidden,
+				InPlanIntersection: allowed == nil || allowed[m.ID],
+			})
 		}
-		writeAdminJSON(w, 200, map[string]any{"models": models, "exclude_models": excludes})
+		writeAdminJSON(w, 200, map[string]any{
+			"models":                   models,
+			"exclude_models":           cfg.Excludes(),
+			"expose_models":            cfg.Exposed(),
+			"new_models_default":       cfg.NewModelsPolicy(),
+			"plan_intersection_active": allowed != nil,
+			"plan_intersection_count":  len(allowed),
+		})
 	}
 }
 
 // handleAdminModelsRefresh re-fetches the upstream model catalog on demand
-// using the primary account, regardless of whether the catalog is already
-// populated. The WebUI "refresh models" button posts here.
+// using the first enabled account, regardless of whether the catalog is
+// already populated. The WebUI "refresh models" button posts here.
 func handleAdminModelsRefresh(cfg *Config, pool *AccountPool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		count, err := RefreshModels(cfg.UpstreamBaseURL(), pool)
@@ -383,10 +498,9 @@ func handleAdminModelsRefresh(cfg *Config, pool *AccountPool) http.HandlerFunc {
 	}
 }
 
-// handleAdminModelsPut sets the exposed model set. The persisted
-// exclude_models becomes "catalog IDs the user unchecked"; prefix entries
-// that match no loaded model are kept so they still guard chat-time
-// requests for models outside the current catalog.
+// handleAdminModelsPut sets the exposed model set. In "expose" mode it updates
+// exclude_models (keeping non-catalog prefix entries); in "hide" mode it
+// updates expose_models (keeping non-catalog explicit entries).
 func handleAdminModelsPut(cfg *Config) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -398,41 +512,79 @@ func handleAdminModelsPut(cfg *Config) http.HandlerFunc {
 		}
 		exposed := make(map[string]bool, len(body.Exposed))
 		for _, id := range body.Exposed {
-			exposed[strings.TrimSpace(id)] = true
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				exposed[trimmed] = true
+			}
 		}
 
-		excludes := make([]string, 0, len(body.Exposed))
-		catalog := modelCatalogSnapshot()
-		known := make(map[string]bool, len(catalog))
-		for _, m := range catalog {
-			known[m.ID] = true
-			if !exposed[m.ID] {
-				excludes = append(excludes, m.ID)
-			}
-		}
-		for _, e := range cfg.Excludes() {
-			if known[e] {
-				continue
-			}
-			matchesCatalog := false
-			for id := range known {
-				if isModelExcluded(id, []string{e}) {
-					matchesCatalog = true
-					break
+		catalog := getModelCatalog()
+		policy := cfg.NewModelsPolicy()
+		if policy == NewModelsHide {
+			nextExposed := make([]string, 0, len(body.Exposed))
+			known := make(map[string]bool, len(catalog))
+			seen := make(map[string]bool, len(body.Exposed))
+			if len(catalog) > 0 {
+				for _, m := range catalog {
+					known[m.ID] = true
+					if exposed[m.ID] && !seen[m.ID] {
+						nextExposed = append(nextExposed, m.ID)
+						seen[m.ID] = true
+					}
+				}
+				for _, e := range cfg.Exposed() {
+					if !known[e] && !seen[e] {
+						nextExposed = append(nextExposed, e)
+						seen[e] = true
+					}
+				}
+			} else {
+				for _, id := range body.Exposed {
+					id = strings.TrimSpace(id)
+					if id != "" && !seen[id] {
+						nextExposed = append(nextExposed, id)
+						seen[id] = true
+					}
 				}
 			}
-			if !matchesCatalog {
-				excludes = append(excludes, e)
+			cfg.SetExposed(nextExposed)
+		} else {
+			excludes := make([]string, 0, len(catalog))
+			known := make(map[string]bool, len(catalog))
+			for _, m := range catalog {
+				known[m.ID] = true
+				if !exposed[m.ID] {
+					excludes = append(excludes, m.ID)
+				}
 			}
+			for _, e := range cfg.Excludes() {
+				if known[e] {
+					continue
+				}
+				matchesCatalog := false
+				for id := range known {
+					if isModelExcluded(id, []string{e}) {
+						matchesCatalog = true
+						break
+					}
+				}
+				if !matchesCatalog {
+					excludes = append(excludes, e)
+				}
+			}
+			cfg.SetExcludes(excludes)
 		}
 
-		cfg.SetExcludes(excludes)
 		if err := saveConfig(configFile, cfg); err != nil {
 			writeAdminError(w, r, 500, "applied but saving config failed: "+err.Error())
 			return
 		}
-		log.Printf("model exposure updated via webui (%d exposed, %d excluded)", len(exposed), len(excludes))
-		writeAdminJSON(w, 200, map[string]any{"exclude_models": excludes})
+		log.Printf("model exposure updated via webui (policy=%s, %d exposed)", policy, len(exposed))
+		writeAdminJSON(w, 200, map[string]any{
+			"ok":                 true,
+			"new_models_default": policy,
+			"exclude_models":     cfg.Excludes(),
+			"expose_models":      cfg.Exposed(),
+		})
 	}
 }
 
@@ -584,7 +736,7 @@ func testAccountKey(baseURL, apiKey string) accountTestResult {
 		result.Error = err.Error()
 		return result
 	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	setCCHeaders(req.Header, apiKey)
 
 	start := time.Now()
 	resp, err := client.Do(req)
@@ -618,37 +770,46 @@ func handleAdminSettingsGet(cfg *Config) http.HandlerFunc {
 
 func adminSettingsFrom(cfg *Config) adminSettings {
 	return adminSettings{
-		BaseURL:          cfg.UpstreamBaseURL(),
-		ExcludeModels:    cfg.Excludes(),
-		Host:             cfg.Host,
-		Port:             cfg.Port,
-		WebUI:            cfg.WebUIEnabled(),
-		AdminPasswordSet: cfg.adminPassword() != "",
+		BaseURL:                cfg.UpstreamBaseURL(),
+		ExcludeModels:          cfg.Excludes(),
+		NewModelsDefault:       cfg.NewModelsPolicy(),
+		ZDR:                    cfg.ZDRMode(),
+		DisableSessionIdentity: cfg.SessionIdentityDisabled(),
+		Host:                   cfg.Host,
+		Port:                   cfg.Port,
+		WebUI:                  cfg.WebUIEnabled(),
+		AdminPasswordSet:       cfg.adminPassword() != "",
 	}
 }
 
 type adminSettings struct {
-	BaseURL          string   `json:"base_url"`
-	ExcludeModels    []string `json:"exclude_models"`
-	Host             string   `json:"host"`
-	Port             int      `json:"port"`
-	WebUI            bool     `json:"webui"`
-	AdminPasswordSet bool     `json:"admin_password_set"`
+	BaseURL                string   `json:"base_url"`
+	ExcludeModels          []string `json:"exclude_models"`
+	NewModelsDefault       string   `json:"new_models_default"`
+	ZDR                    string   `json:"zdr"`
+	DisableSessionIdentity bool     `json:"disable_session_identity"`
+	Host                   string   `json:"host"`
+	Port                   int      `json:"port"`
+	WebUI                  bool     `json:"webui"`
+	AdminPasswordSet       bool     `json:"admin_password_set"`
 }
 
 type adminSettingsUpdate struct {
-	BaseURL       *string   `json:"base_url"`
-	ExcludeModels *[]string `json:"exclude_models"`
-	Host          *string   `json:"host"`
-	Port          *int      `json:"port"`
-	WebUI         *bool     `json:"webui"`
-	AdminPassword *string   `json:"admin_password"`
-	OldPassword   *string   `json:"old_password"`
+	BaseURL                *string   `json:"base_url"`
+	ExcludeModels          *[]string `json:"exclude_models"`
+	NewModelsDefault       *string   `json:"new_models_default"`
+	ZDR                    *string   `json:"zdr"`
+	DisableSessionIdentity *bool     `json:"disable_session_identity"`
+	Host                   *string   `json:"host"`
+	Port                   *int      `json:"port"`
+	WebUI                  *bool     `json:"webui"`
+	AdminPassword          *string   `json:"admin_password"`
+	OldPassword            *string   `json:"old_password"`
 }
 
-// handleAdminSettingsPut applies settings. exclude_models, base_url, and the
-// admin password take effect immediately; host, port, and webui need a
-// restart, which the response reports back.
+// handleAdminSettingsPut applies settings. exclude_models, base_url,
+// disable_session_identity, and the admin password take effect immediately;
+// host, port, and webui need a restart, which the response reports back.
 func handleAdminSettingsPut(cfg *Config, cc *CCClient, pool *AccountPool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body adminSettingsUpdate
@@ -673,6 +834,14 @@ func handleAdminSettingsPut(cfg *Config, cc *CCClient, pool *AccountPool) http.H
 		if body.ExcludeModels != nil {
 			cfg.SetExcludes(normalizeExcludeModels(*body.ExcludeModels))
 		}
+		if body.NewModelsDefault != nil {
+			policy := strings.ToLower(strings.TrimSpace(*body.NewModelsDefault))
+			if policy != NewModelsExpose && policy != NewModelsHide {
+				writeAdminError(w, r, 400, "new_models_default must be \"expose\" or \"hide\"")
+				return
+			}
+			cfg.SwitchNewModelsPolicy(policy, getModelCatalog())
+		}
 		if body.BaseURL != nil {
 			url := strings.TrimSpace(*body.BaseURL)
 			if url == "" {
@@ -681,6 +850,19 @@ func handleAdminSettingsPut(cfg *Config, cc *CCClient, pool *AccountPool) http.H
 			}
 			cfg.SetUpstreamBaseURL(url)
 			cc.SetBaseURL(url)
+		}
+		if body.ZDR != nil {
+			mode, ok := normalizeGlobalZDRMode(*body.ZDR)
+			if !ok {
+				writeAdminError(w, r, 400, "zdr must be \"off\", \"on\", or \"passthrough\"")
+				return
+			}
+			cfg.SetZDRMode(mode)
+			cc.SetZDRMode(mode)
+		}
+		if body.DisableSessionIdentity != nil {
+			cfg.SetSessionIdentityDisabled(*body.DisableSessionIdentity)
+			cc.SetSessionIDDisabled(*body.DisableSessionIdentity)
 		}
 		if body.AdminPassword != nil {
 			password := strings.TrimSpace(*body.AdminPassword)
@@ -862,7 +1044,7 @@ func addOAuthAccount(pool *AccountPool, cfg *Config, quotas *QuotaService, cb oa
 	if err := persistPool(pool, cfg); err != nil {
 		return nil, err
 	}
-	if modelCatalogLen() == 0 && acct.Enabled {
+	if len(getModelCatalog()) == 0 && acct.Enabled {
 		FetchProviderModels(cfg.UpstreamBaseURL(), acct.APIKey)
 	}
 	quotas.RefreshAsync(acct)

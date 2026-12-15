@@ -2,6 +2,7 @@ package app
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -31,11 +32,21 @@ type Account struct {
 	lastErrorAt      time.Time
 	lastUsedAt       time.Time
 	rateLimitedUntil time.Time
-	authFailures     int
+	authFailures     atomic.Int64
+	pauseBelow       float64
+	paused           bool
+	lastRemaining    *float64
+	zdr              string
 }
 
-func newAccount(name, apiKey string, enabled bool) *Account {
-	return &Account{ID: accountID(apiKey), Name: name, APIKey: apiKey, Enabled: enabled}
+func newAccount(name, apiKey string, enabled bool, pauseBelow float64) *Account {
+	return &Account{
+		ID:         accountID(apiKey),
+		Name:       name,
+		APIKey:     apiKey,
+		Enabled:    enabled,
+		pauseBelow: pauseBelow,
+	}
 }
 
 // accountID derives a stable identifier from the key so stats survive renames
@@ -58,6 +69,80 @@ func (a *Account) RateLimited(now time.Time) bool {
 	return now.Before(a.rateLimitedUntil)
 }
 
+// Paused reports whether the credit threshold currently parks this account.
+// A paused account is skipped by the pool but keeps its configuration and
+// history; it resumes automatically once the balance recovers.
+func (a *Account) Paused() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.paused
+}
+
+// ZDRMode returns the per-account ZDR override: "inherit", "on", or "off".
+func (a *Account) ZDRMode() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.zdr == "" {
+		return ZDRInherit
+	}
+	return a.zdr
+}
+
+// SetZDRMode updates the per-account ZDR override ("inherit", "on", or "off").
+func (a *Account) SetZDRMode(mode string) {
+	norm, ok := normalizeZDRMode(mode)
+	if !ok {
+		norm = ZDRInherit
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if norm == ZDRInherit {
+		a.zdr = ""
+	} else {
+		a.zdr = norm
+	}
+}
+
+// PauseThreshold returns the configured remaining-credit floor, 0 when unset.
+func (a *Account) PauseThreshold() float64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.pauseBelow
+}
+
+// SetPauseThreshold changes the floor and re-evaluates the pause state against
+// the last observed balance, so lowering it takes effect immediately.
+func (a *Account) SetPauseThreshold(v float64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.pauseBelow = v
+	a.applyPauseLocked()
+}
+
+// ApplyQuotaThreshold re-evaluates the pause state from the latest remaining
+// monthly balance. A nil balance means the value is unknown (no quota data
+// yet) and leaves the current state untouched.
+func (a *Account) ApplyQuotaThreshold(remaining *float64) {
+	if remaining == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	value := *remaining
+	a.lastRemaining = &value
+	a.applyPauseLocked()
+}
+
+// applyPauseLocked parks the account when the balance is at or below the
+// configured floor. The caller holds a.mu.
+func (a *Account) applyPauseLocked() {
+	if a.pauseBelow <= 0 || a.lastRemaining == nil {
+		a.paused = false
+		return
+	}
+	a.paused = *a.lastRemaining <= a.pauseBelow
+}
+
 func (a *Account) RecordSuccess() {
 	now := time.Now()
 	a.mu.Lock()
@@ -65,7 +150,7 @@ func (a *Account) RecordSuccess() {
 	a.lastUsedAt = now
 	a.lastError = ""
 	a.lastErrorAt = time.Time{}
-	a.authFailures = 0
+	a.authFailures.Store(0)
 }
 
 func (a *Account) RecordFailure(err error) {
@@ -81,15 +166,25 @@ func (a *Account) RecordFailure(err error) {
 	if errors.As(err, &upstreamErr) {
 		switch {
 		case upstreamErr.Status == http.StatusTooManyRequests:
-			cooldown := defaultRateLimitCooldown
-			if seconds, parseErr := strconv.Atoi(upstreamErr.RetryAfter); parseErr == nil && seconds > 0 {
-				cooldown = time.Duration(seconds) * time.Second
-			}
-			a.rateLimitedUntil = now.Add(cooldown)
+			a.rateLimitedUntil = now.Add(parseRetryAfterCooldown(upstreamErr.RetryAfter, now))
 		case upstreamErr.Status == http.StatusUnauthorized || upstreamErr.Status == http.StatusForbidden:
-			a.authFailures++
+			a.authFailures.Add(1)
 		}
 	}
+}
+
+func parseRetryAfterCooldown(raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return defaultRateLimitCooldown
+	}
+	if seconds, err := strconv.Atoi(raw); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if retryAt, err := http.ParseTime(raw); err == nil && retryAt.After(now) {
+		return retryAt.Sub(now)
+	}
+	return defaultRateLimitCooldown
 }
 
 // authErrorThreshold marks an account as suspect once this many consecutive
@@ -99,18 +194,21 @@ const authErrorThreshold = 3
 // AccountView is the JSON projection of an account for the admin API. It never
 // contains the raw key.
 type AccountView struct {
-	ID               string     `json:"id"`
-	Name             string     `json:"name"`
-	KeyMasked        string     `json:"key_masked"`
-	Enabled          bool       `json:"enabled"`
-	RateLimited      bool       `json:"rate_limited"`
-	Status           string     `json:"status"`
-	Errors           int64      `json:"errors"`
-	AuthFailures     int        `json:"auth_failures"`
-	LastError        string     `json:"last_error,omitempty"`
-	LastErrorAt      *time.Time `json:"last_error_at,omitempty"`
-	LastUsedAt       *time.Time `json:"last_used_at,omitempty"`
-	RateLimitedUntil *time.Time `json:"rate_limited_until,omitempty"`
+	ID                string     `json:"id"`
+	Name              string     `json:"name"`
+	KeyMasked         string     `json:"key_masked"`
+	Enabled           bool       `json:"enabled"`
+	RateLimited       bool       `json:"rate_limited"`
+	Paused            bool       `json:"paused"`
+	PauseBelowCredits float64    `json:"pause_below_credits"`
+	ZDR               string     `json:"zdr"`
+	Status            string     `json:"status"`
+	Errors            int64      `json:"errors"`
+	AuthFailures      int        `json:"auth_failures"`
+	LastError         string     `json:"last_error,omitempty"`
+	LastErrorAt       *time.Time `json:"last_error_at,omitempty"`
+	LastUsedAt        *time.Time `json:"last_used_at,omitempty"`
+	RateLimitedUntil  *time.Time `json:"rate_limited_until,omitempty"`
 }
 
 func (a *Account) View() AccountView {
@@ -119,12 +217,18 @@ func (a *Account) View() AccountView {
 	defer a.mu.Unlock()
 
 	view := AccountView{
-		ID:           a.ID,
-		Name:         a.Name,
-		KeyMasked:    a.MaskedKey(),
-		Enabled:      a.Enabled,
-		Errors:       a.Errors.Load(),
-		AuthFailures: a.authFailures,
+		ID:                a.ID,
+		Name:              a.Name,
+		KeyMasked:         a.MaskedKey(),
+		Enabled:           a.Enabled,
+		Paused:            a.paused,
+		PauseBelowCredits: a.pauseBelow,
+		ZDR:               ZDRInherit,
+		Errors:            a.Errors.Load(),
+		AuthFailures:      int(a.authFailures.Load()),
+	}
+	if a.zdr != "" {
+		view.ZDR = a.zdr
 	}
 	if a.lastError != "" {
 		view.LastError = a.lastError
@@ -145,8 +249,10 @@ func (a *Account) View() AccountView {
 		view.Status = "disabled"
 	case now.Before(a.rateLimitedUntil):
 		view.Status = "rate_limited"
-	case a.authFailures >= authErrorThreshold:
+	case a.authFailures.Load() >= authErrorThreshold:
 		view.Status = "auth_error"
+	case a.paused:
+		view.Status = "paused"
 	default:
 		view.Status = "ok"
 	}
@@ -166,14 +272,17 @@ func NewAccountPool(list []AccountConfig) *AccountPool {
 		if strings.TrimSpace(ac.APIKey) == "" {
 			continue
 		}
-		pool.accounts = append(pool.accounts, newAccount(ac.Name, ac.APIKey, ac.IsEnabled()))
+		acct := newAccount(ac.Name, ac.APIKey, ac.IsEnabled(), ac.PauseBelowCredits)
+		acct.SetZDRMode(ac.ZDR)
+		pool.accounts = append(pool.accounts, acct)
 	}
 	return pool
 }
 
-// Acquire picks the next eligible account in round-robin order. Disabled and
-// rate-limited accounts are skipped; nil means every enabled account is
-// currently rate limited (or the pool is empty).
+// Acquire picks the next eligible account in round-robin order. Disabled,
+// rate-limited and credit-paused accounts are skipped; nil means every enabled
+// account is currently cooling down or parked below its threshold (or the pool
+// is empty).
 func (p *AccountPool) Acquire() *Account {
 	now := time.Now()
 	p.mu.RLock()
@@ -186,12 +295,45 @@ func (p *AccountPool) Acquire() *Account {
 	start := int((p.cursor.Add(1) - 1) % uint64(n))
 	for i := 0; i < n; i++ {
 		a := p.accounts[(start+i)%n]
-		if !a.Enabled || a.RateLimited(now) {
+		if !a.Enabled || a.RateLimited(now) || a.Paused() || a.authFailures.Load() >= authErrorThreshold {
 			continue
 		}
 		return a
 	}
 	return nil
+}
+
+// AcquireOrder returns all currently eligible accounts ordered for one request.
+// When sessionID is non-empty, the starting account is chosen deterministically
+// from sessionID so every turn of a conversation sticks to the same upstream
+// account (preserving account-scoped prompt caches), while subsequent entries
+// provide automatic failover order if the preferred account fails or is rate
+// limited. When sessionID is empty, the starting index advances round-robin.
+func (p *AccountPool) AcquireOrder(sessionID string) []*Account {
+	now := time.Now()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	n := len(p.accounts)
+	if n == 0 {
+		return nil
+	}
+	var start int
+	if sessionID != "" {
+		sum := sha256.Sum256([]byte(sessionID))
+		start = int(binary.BigEndian.Uint64(sum[:8]) % uint64(n))
+	} else {
+		start = int((p.cursor.Add(1) - 1) % uint64(n))
+	}
+	out := make([]*Account, 0, n)
+	for i := 0; i < n; i++ {
+		a := p.accounts[(start+i)%n]
+		if !a.Enabled || a.RateLimited(now) || a.Paused() || a.authFailures.Load() >= authErrorThreshold {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 func (p *AccountPool) Len() int {
@@ -259,7 +401,7 @@ func (p *AccountPool) Add(name, apiKey string, enabled bool) (*Account, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	account := newAccount(name, apiKey, enabled)
+	account := newAccount(name, apiKey, enabled, 0)
 	p.accounts = append(p.accounts, account)
 	return account, nil
 }
@@ -283,6 +425,41 @@ func (p *AccountPool) SetEnabled(id string, enabled bool) bool {
 	}
 	a.Enabled = enabled
 	return true
+}
+
+// SetPauseBelowCredits updates one account's remaining-credit floor. Zero
+// clears the guard and resumes the account immediately.
+func (p *AccountPool) SetPauseBelowCredits(id string, v float64) bool {
+	a := p.Get(id)
+	if a == nil {
+		return false
+	}
+	a.SetPauseThreshold(v)
+	return true
+}
+
+// SetZDR updates one account's ZDR override ("inherit", "on", or "off").
+func (p *AccountPool) SetZDR(id, mode string) bool {
+	a := p.Get(id)
+	if a == nil {
+		return false
+	}
+	a.SetZDRMode(mode)
+	return true
+}
+
+// PausedCount reports how many enabled accounts are parked below their
+// credit threshold.
+func (p *AccountPool) PausedCount() int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	n := 0
+	for _, a := range p.accounts {
+		if a.Enabled && a.Paused() {
+			n++
+		}
+	}
+	return n
 }
 
 func (p *AccountPool) Rename(id, name string) bool {
@@ -324,6 +501,12 @@ func (p *AccountPool) SetKey(id, newKey string) (string, error) {
 	a.mu.Lock()
 	a.APIKey = newKey
 	a.ID = newID
+	a.authFailures.Store(0)
+	a.rateLimitedUntil = time.Time{}
+	a.paused = false
+	a.lastRemaining = nil
+	a.lastError = ""
+	a.lastErrorAt = time.Time{}
 	a.mu.Unlock()
 	return newID, nil
 }
@@ -386,10 +569,16 @@ func (p *AccountPool) Config() []AccountConfig {
 	list := make([]AccountConfig, 0, len(p.accounts))
 	for _, a := range p.accounts {
 		enabled := a.Enabled
+		zdr := a.ZDRMode()
+		if zdr == ZDRInherit {
+			zdr = ""
+		}
 		list = append(list, AccountConfig{
-			Name:    a.Name,
-			APIKey:  a.APIKey,
-			Enabled: &enabled,
+			Name:              a.Name,
+			APIKey:            a.APIKey,
+			Enabled:           &enabled,
+			PauseBelowCredits: a.PauseThreshold(),
+			ZDR:               zdr,
 		})
 	}
 	return list

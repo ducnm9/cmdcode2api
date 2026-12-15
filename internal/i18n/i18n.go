@@ -44,19 +44,26 @@ var translations = map[Lang]map[string]string{
 		"request body is required": "Nội dung yêu cầu không được để trống",
 
 		// accounts
-		"account not found":                       "Không tìm thấy tài khoản",
-		"api_key is required":                     "api_key là bắt buộc",
-		"api_key cannot be empty":                 "api_key không được để trống",
-		"an account with this key already exists": "Đã tồn tại tài khoản với key này",
+		"account not found":                           "Không tìm thấy tài khoản",
+		"api_key is required":                         "api_key là bắt buộc",
+		"api_key cannot be empty":                     "api_key không được để trống",
+		"an account with this key already exists":     "Đã tồn tại tài khoản với key này",
+		"zdr must be \"inherit\", \"on\", or \"off\"": "zdr phải là \"inherit\", \"on\" hoặc \"off\"",
+		"pause_below_credits cannot be negative":      "pause_below_credits không được âm",
+		"Available Models":                            "Model khả dụng",
+		"All-accounts plan intersection":              "Giao các gói của mọi tài khoản",
+		"Extra usage":                                 "Mức dùng bổ sung",
 
 		// client keys
 		"key not found":                        "Không tìm thấy khóa",
 		"a key with this value already exists": "Đã tồn tại khóa với giá trị này",
 
 		// settings
-		"admin_password must be at least 8 characters": "admin_password phải có ít nhất 8 ký tự",
-		"base_url cannot be empty":                     "base_url không được để trống",
-		"current admin password is incorrect":          "Mật khẩu quản trị hiện tại không đúng",
+		"admin_password must be at least 8 characters":      "admin_password phải có ít nhất 8 ký tự",
+		"base_url cannot be empty":                          "base_url không được để trống",
+		"current admin password is incorrect":               "Mật khẩu quản trị hiện tại không đúng",
+		"new_models_default must be \"expose\" or \"hide\"": "new_models_default phải là \"expose\" hoặc \"hide\"",
+		"zdr must be \"off\", \"on\", or \"passthrough\"":   "zdr phải là \"off\", \"on\" hoặc \"passthrough\"",
 
 		// OAuth
 		"oauth callback url must use http or https":       "URL callback phải dùng http hoặc https",

@@ -1,11 +1,9 @@
 package app
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 )
 
 // modelsUpstream serves a minimal /provider/v1/models response and records how
@@ -77,7 +75,7 @@ func TestRefreshModelsHappyPathUsesPrimaryKey(t *testing.T) {
 	if seenAuth != "Bearer cc-primary-key" {
 		t.Fatalf("auth = %q, want primary account key", seenAuth)
 	}
-	cat := modelCatalogSnapshot()
+	cat := getModelCatalog()
 	if len(cat) != 2 || cat[0].ID != "a/model-x" {
 		t.Fatalf("catalog = %+v", cat)
 	}
@@ -101,29 +99,9 @@ func TestRefreshModelsFailureKeepsCurrentCatalog(t *testing.T) {
 		t.Fatal("want error on upstream 502, got nil")
 	}
 	// A transient failure must not wipe a working catalog.
-	cat := modelCatalogSnapshot()
+	cat := getModelCatalog()
 	if len(cat) != 1 || cat[0].ID != "keep/me" {
 		t.Fatalf("catalog mutated on failure: %+v", cat)
-	}
-}
-
-func TestRunModelRefreshStopsOnContextCancel(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cfg := &Config{}
-	cfg.SetUpstreamBaseURL("http://unused")
-	pool := NewAccountPool(nil)
-
-	done := make(chan struct{})
-	go func() {
-		RunModelRefresh(ctx, cfg, pool)
-		close(done)
-	}()
-
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("RunModelRefresh did not return after context cancel")
 	}
 }
 
