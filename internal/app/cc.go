@@ -511,11 +511,15 @@ func decodeSSEEvent(payload string) (CCStreamEvent, error) {
 }
 
 // ccCLIVersion is reported as x-command-code-version on every upstream request.
-// Keep it aligned with the command-code release the wire format below was
-// verified against.
-// Last verified against command-code 1.95.0 (/v1/generate, tool-call and
-// reasoning events, /v1/whoami, /v1/billing/* and /v1/usage/summary).
-const ccCLIVersion = "1.95.0"
+// Command Code enforces a minimum version: stale values are rejected with
+// 403 "This version of Command Code is no longer supported" (seen 2026-12 with
+// 1.54.2, minimum 1.96.0 for the Go plan). Bump this to the latest
+// command-code release whenever that error shows up.
+// Wire format last verified against command-code 1.95.0 (/v1/generate,
+// tool-call and reasoning events, /v1/whoami, /v1/billing/* and
+// /v1/usage/summary); headers re-checked against 1.96.2 (x-cli-surface is
+// optional and User-Agent is still the literal "cli").
+const ccCLIVersion = "1.96.2"
 
 // ccCLIEnvironment mirrors the official CLI's x-cli-environment value.
 const ccCLIEnvironment = "production"

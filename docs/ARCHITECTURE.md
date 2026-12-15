@@ -152,7 +152,7 @@ chuẩn hóa thành bốn loại: text, reasoning, tool-call, finish. Handler ph
 dưới dạng chunk OpenAI (stream) hoặc gom thành `ChatResponse` (non-stream).
 
 `setCCHeaders` gắn danh tính CLI trên mọi request upstream (generate + quota):
-`Authorization: Bearer`, `x-command-code-version` (`ccCLIVersion = "1.54.2"`),
+`Authorization: Bearer`, `x-command-code-version` (`ccCLIVersion = "1.96.2"`),
 `x-cli-environment = "production"`, `User-Agent = "cli"`.
 
 ## 6. Account pool & client keys (`accounts.go`, `clientkeys.go`)
