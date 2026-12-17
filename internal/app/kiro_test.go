@@ -49,6 +49,7 @@ func TestKiroHelperProcess(t *testing.T) {
 		Prompt string   `json:"prompt"`
 		Tools  []string `json:"tools"`
 	}
+	mcpURL := ""
 	activeMode := "vibe"
 	activeModel := "auto"
 
@@ -88,6 +89,12 @@ func TestKiroHelperProcess(t *testing.T) {
 			if mode == "auth" {
 				send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32000, "message": "Authentication required. Not logged in."}})
 				continue
+			}
+			if params, _ := msg["params"].(map[string]any); params != nil {
+				if servers, _ := params["mcpServers"].([]any); len(servers) > 0 {
+					first, _ := servers[0].(map[string]any)
+					mcpURL, _ = first["url"].(string)
+				}
 			}
 			send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "s1"}})
 		case "session/set_config_option":
@@ -153,6 +160,44 @@ func TestKiroHelperProcess(t *testing.T) {
 				update("agent_message_chunk", "calls>\n[{\"name\":\"get_weather\",\"arguments\":{\"city\": \"Hanoi\"}}]\n</tool_calls>")
 			case "badtool":
 				update("agent_message_chunk", "<tool_calls>not json</tool_calls>")
+			case "native", "native2":
+				// Act like Kiro with an MCP server: list tools, call the
+				// first one (blocking until the gateway answers), report.
+				if strings.Join(agent.Tools, ",") != "@gw" || mcpURL == "" {
+					update("agent_message_chunk", fmt.Sprintf("bad native setup tools=%v url=%q", agent.Tools, mcpURL))
+					break
+				}
+				mcp := func(method string, params any) map[string]any {
+					body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+					resp, err := http.Post(mcpURL, "application/json", strings.NewReader(string(body)))
+					if err != nil {
+						return map[string]any{"error": err.Error()}
+					}
+					defer resp.Body.Close()
+					var out map[string]any
+					json.NewDecoder(resp.Body).Decode(&out)
+					return out
+				}
+				mcp("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+				listed, _ := mcp("tools/list", map[string]any{})["result"].(map[string]any)
+				tools, _ := listed["tools"].([]any)
+				firstTool, _ := tools[0].(map[string]any)
+				name, _ := firstTool["name"].(string)
+				update("agent_message_chunk", "Looking it up. ")
+				calls := []string{"Hanoi"}
+				if mode == "native2" {
+					calls = append(calls, "Paris")
+				}
+				var results []string
+				for _, city := range calls {
+					out := mcp("tools/call", map[string]any{"name": name, "arguments": map[string]any{"city": city}})
+					res, _ := out["result"].(map[string]any)
+					content, _ := res["content"].([]any)
+					item, _ := content[0].(map[string]any)
+					text, _ := item["text"].(string)
+					results = append(results, fmt.Sprintf("%s(isError=%v)", text, res["isError"]))
+				}
+				update("agent_message_chunk", "results="+strings.Join(results, ";")+" prompt_len="+fmt.Sprint(len(text)))
 			case "pool", "nomodel":
 				update("agent_message_chunk", fmt.Sprintf("agent=%s model=%s tools=%d agent_prompt=%q prompt=%s", activeMode, activeModel, len(agent.Tools), agent.Prompt, text))
 			default:
@@ -194,6 +239,9 @@ func newTestKiroProviderPrewarm(t *testing.T, mode string, prewarm int) *KiroPro
 		}
 		return ""
 	}
+	// Native tools are exercised by kiro_native_test.go; the older tests
+	// pin text emulation, which stays the fallback path.
+	p.native = nil
 	t.Cleanup(p.Close)
 	p.newCmd = func(ctx context.Context, _ string, args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestKiroHelperProcess$", "--"}, args...)...)

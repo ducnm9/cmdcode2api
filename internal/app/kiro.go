@@ -87,6 +87,10 @@ type KiroConfig struct {
 	// Prewarm is how many kiro-cli sessions are kept started ahead of
 	// requests; nil means kiroDefaultPrewarm and 0 turns the pool off.
 	Prewarm *int `yaml:"prewarm,omitempty"`
+	// NativeTools hands client tools to Kiro as an MCP server so the model
+	// calls them natively (kiro_native.go); nil means on, false falls back
+	// to text emulation (kiro_tools.go).
+	NativeTools *bool `yaml:"native_tools,omitempty"`
 }
 
 type kiroCommandFactory func(ctx context.Context, name string, args ...string) *exec.Cmd
@@ -105,7 +109,8 @@ type KiroProvider struct {
 	homeErr   error
 	lastPrune atomic.Int64 // unix nanos of the last HOME prune
 
-	pool *kiroPool // nil when prewarm is 0
+	pool   *kiroPool      // nil when prewarm is 0
+	native *kiroNativeHub // nil when native tools are off
 
 	getenv func(string) string
 	stats  kiroStats
@@ -154,6 +159,9 @@ func NewKiroProvider(cfg KiroConfig) *KiroProvider {
 	if prewarm > 0 {
 		p.pool = newKiroPool(p, prewarm)
 	}
+	if kiroNativeEnabled(cfg, os.Getenv) {
+		p.native = newKiroNativeHub(p)
+	}
 	return p
 }
 
@@ -201,14 +209,19 @@ type kiroTurn struct {
 	model  string // Kiro model id; "auto" leaves the choice to Kiro
 	system string // becomes the agent prompt; empty uses the default
 	prompt string
+	// mcpTools lets the agent use the gateway's MCP tools (native mode).
+	mcpTools bool
 }
 
 // kiroResult is what a finished turn reports.
 type kiroResult struct {
 	stopReason string
 	credits    float64 // Kiro bills credits, not tokens
-	toolCalls  int     // emulated tool calls returned to the client
+	toolCalls  int     // tool calls returned to the client
 	timing     kiroTiming
+	// nativeCalls is the tool call a native turn paused on; the gateway
+	// already holds it open over MCP.
+	nativeCalls []ToolCall
 }
 
 // kiroTiming breaks one turn's latency down for the request log.
@@ -262,7 +275,7 @@ func (p *KiroProvider) Run(ctx context.Context, turn kiroTurn, onDelta func(kiro
 		p.pool.start()
 		sess = p.pool.take()
 		if sess == nil {
-			sess, err = p.startSession(ctx, ctx, kiroPoolAgent)
+			sess, err = p.startSession(ctx, ctx, kiroPoolAgent, nil)
 			if err != nil {
 				return res, err
 			}
@@ -286,7 +299,7 @@ func (p *KiroProvider) Run(ctx context.Context, turn kiroTurn, onDelta func(kiro
 		// file; they go with the agent so the shared HOME does not collect
 		// them.
 		defer removeKiroAgent(agentFile)
-		sess, err = p.startSession(ctx, ctx, agentName)
+		sess, err = p.startSession(ctx, ctx, agentName, nil)
 		if err != nil {
 			return res, err
 		}
@@ -419,7 +432,10 @@ func (s *kiroSession) setModel(ctx context.Context, model string) error {
 // startSession launches kiro-cli and prepares a session on agentName. procCtx
 // bounds the process lifetime and rpcCtx the setup calls; they differ for
 // pooled sessions, which outlive the warm-up but not the gateway.
-func (p *KiroProvider) startSession(rpcCtx, procCtx context.Context, agentName string) (_ *kiroSession, err error) {
+func (p *KiroProvider) startSession(rpcCtx, procCtx context.Context, agentName string, mcpServers []any) (_ *kiroSession, err error) {
+	if mcpServers == nil {
+		mcpServers = []any{}
+	}
 	began := time.Now()
 	// One scratch dir per process holds an empty cwd and TMPDIR, so Kiro
 	// reads nothing the gateway owns and what it writes there is removed.
@@ -467,6 +483,7 @@ func (p *KiroProvider) startSession(rpcCtx, procCtx context.Context, agentName s
 		})
 	}
 	conn := newACPConn(stdin)
+	conn.allowGatewayTools.Store(len(mcpServers) > 0)
 	go conn.readLoop(bufio.NewReaderSize(stdout, 64*1024))
 	s := &kiroSession{cmd: cmd, conn: conn, stdin: stdin, stderr: stderr, cancel: cancel, dir: dir}
 	defer func() {
@@ -488,7 +505,7 @@ func (p *KiroProvider) startSession(rpcCtx, procCtx context.Context, agentName s
 
 	raw, err := conn.call(rpcCtx, "session/new", map[string]any{
 		"cwd":        work,
-		"mcpServers": []any{},
+		"mcpServers": mcpServers,
 	}, nil)
 	if err != nil {
 		return nil, s.exitErr(rpcCtx, kiroRPCError(err))
@@ -590,13 +607,24 @@ func writeKiroAgent(home, name string, turn kiroTurn) (string, error) {
 	system := strings.TrimSpace(turn.system)
 	if system == "" {
 		system = kiroDefaultSystemPrompt
+		if turn.mcpTools {
+			system = kiroToolBasePrompt
+		}
+	}
+	// Only the gateway's own MCP server is ever allowed: Kiro's built-in
+	// tools (shell, files) stay off in every mode.
+	tools := []string{}
+	description := "Chat-only agent for the cmdcode2api gateway (no tools)"
+	if turn.mcpTools {
+		tools = []string{"@" + kiroMCPServerName}
+		description = "Agent for the cmdcode2api gateway; only the client's tools, via the gateway"
 	}
 	agent := map[string]any{
 		"name":         name,
-		"description":  "Chat-only agent for the cmdcode2api gateway (no tools)",
+		"description":  description,
 		"prompt":       system,
-		"tools":        []string{},
-		"allowedTools": []string{},
+		"tools":        tools,
+		"allowedTools": tools,
 		"mcpServers":   map[string]any{},
 		"resources":    []string{},
 	}
@@ -748,6 +776,12 @@ func kiroFinishReason(stopReason string) string {
 // conversation is replayed as a transcript; a lone user message is sent
 // verbatim so simple calls stay natural.
 func kiroPromptFromMessages(msgs []Message) (system, prompt string, err error) {
+	return kiroPromptFromMessagesWith(msgs, kiroRenderToolCalls)
+}
+
+// kiroPromptFromMessagesWith is kiroPromptFromMessages with a choice of how
+// past assistant tool calls are written into the transcript.
+func kiroPromptFromMessagesWith(msgs []Message, renderCalls func([]ToolCall) string) (system, prompt string, err error) {
 	var systems []string
 	var convo []Message
 	for _, m := range msgs {
@@ -783,7 +817,7 @@ func kiroPromptFromMessages(msgs []Message) (system, prompt string, err error) {
 		switch m.Role {
 		case "assistant":
 			if len(m.ToolCalls) > 0 {
-				text = strings.TrimSpace(text + "\n" + kiroRenderToolCalls(m.ToolCalls))
+				text = strings.TrimSpace(text + "\n" + renderCalls(m.ToolCalls))
 			}
 			if text != "" {
 				fmt.Fprintf(&b, "### Assistant\n%s\n\n", text)
@@ -843,6 +877,10 @@ type acpConn struct {
 	done    chan struct{} // closed by readLoop when stdout ends
 	stop    chan struct{} // closed by the owner once it stops reading updates
 	once    sync.Once
+
+	// allowGatewayTools approves permission requests for the gateway's own
+	// MCP tools; set only for native-tools sessions.
+	allowGatewayTools atomic.Bool
 }
 
 func newACPConn(w io.Writer) *acpConn {
@@ -974,15 +1012,61 @@ func (c *acpConn) dispatch(line []byte) {
 
 // answerAgentRequest replies to requests the agent sends to the client. The
 // gateway advertises no fs or terminal capability and rejects every tool
-// permission, so the agent can only answer from the model.
+// permission, except, in a native-tools session, calls to the gateway's own
+// MCP server: those only hand the call back to the client.
 func (c *acpConn) answerAgentRequest(msg acpMessage) {
 	reply := map[string]any{"jsonrpc": "2.0", "id": msg.ID}
 	if msg.Method == "session/request_permission" {
-		reply["result"] = map[string]any{"outcome": rejectPermissionOutcome(msg.Params)}
+		outcome := rejectPermissionOutcome(msg.Params)
+		if c.allowGatewayTools.Load() && isGatewayToolPermission(msg.Params) {
+			outcome = allowOncePermissionOutcome(msg.Params)
+		}
+		reply["result"] = map[string]any{"outcome": outcome}
 	} else {
 		reply["error"] = map[string]any{"code": -32601, "message": "method not supported by gateway"}
 	}
 	_ = c.write(reply)
+}
+
+// isGatewayToolPermission reports whether a permission request is for a tool
+// of the gateway's MCP server. Kiro names such tools "@gw/<name>" and, in its
+// metadata, serverName "gw"; both must agree.
+func isGatewayToolPermission(params json.RawMessage) bool {
+	var req struct {
+		ToolCall struct {
+			Title string `json:"title"`
+		} `json:"toolCall"`
+		Meta struct {
+			Kiro struct {
+				MCPTool struct {
+					Identity struct {
+						ServerName string `json:"serverName"`
+					} `json:"identity"`
+				} `json:"mcpTool"`
+			} `json:"kiro"`
+		} `json:"_meta"`
+	}
+	if json.Unmarshal(params, &req) != nil {
+		return false
+	}
+	return strings.HasPrefix(req.ToolCall.Title, "@"+kiroMCPServerName+"/") &&
+		req.Meta.Kiro.MCPTool.Identity.ServerName == kiroMCPServerName
+}
+
+func allowOncePermissionOutcome(params json.RawMessage) map[string]string {
+	var req struct {
+		Options []struct {
+			OptionID string `json:"optionId"`
+			Kind     string `json:"kind"`
+		} `json:"options"`
+	}
+	_ = json.Unmarshal(params, &req)
+	for _, o := range req.Options {
+		if o.Kind == "allow_once" {
+			return map[string]string{"outcome": "selected", "optionId": o.OptionID}
+		}
+	}
+	return rejectPermissionOutcome(params)
 }
 
 func rejectPermissionOutcome(params json.RawMessage) map[string]string {
