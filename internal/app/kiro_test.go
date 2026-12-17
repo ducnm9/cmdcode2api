@@ -533,3 +533,33 @@ func TestKiroEnvIsolatesHome(t *testing.T) {
 		t.Fatalf("env = %s", got)
 	}
 }
+
+func TestKiroOwnsBareModelOnlyWhenCommandCodeLacksIt(t *testing.T) {
+	p := newTestKiroProvider(t, "")
+	t.Cleanup(func() { setModelCatalog(nil) })
+
+	setModelCatalog(nil)
+	if p.Owns("auto") {
+		t.Fatal("with no catalog loaded a bare id must not be claimed")
+	}
+	setModelCatalog([]ModelInfo{{ID: "claude-sonnet-4.6"}, {ID: "deepseek-v3"}})
+	if !p.Owns("kiro/auto") || !p.Owns("auto") {
+		t.Fatal("kiro/auto and a bare Kiro-only id belong to Kiro")
+	}
+	if p.Owns("claude-sonnet-4.6") {
+		t.Fatal("Command Code wins a name both backends offer")
+	}
+	if p.Owns("deepseek-v3") || p.Owns("nope") {
+		t.Fatal("ids Kiro does not serve stay with Command Code")
+	}
+
+	_, h, next := kiroTestServer(t, "")
+	rec := postChat(h, `{"model":"auto","messages":[{"role":"user","content":"hi"}]}`)
+	if *next || rec.Code != http.StatusOK {
+		t.Fatalf("bare auto must reach Kiro: next=%v status=%d body=%s", *next, rec.Code, rec.Body)
+	}
+	var res ChatResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || res.Model != "auto" {
+		t.Fatalf("response must echo the client's model name: %+v %v", res, err)
+	}
+}
