@@ -1585,3 +1585,50 @@ func TestHandleNonStreamRecordsPartialUsageOnEarlyError(t *testing.T) {
 			usage.CacheReadTokens.Load(), usage.CacheWriteTokens.Load())
 	}
 }
+
+func TestCCClientUnknownModelNeitherFailsOverNorBlamesAccounts(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"Model/provider not recognized: anthropic:auto"}`))
+	}))
+	defer srv.Close()
+	pool := NewAccountPool([]AccountConfig{{Name: "a", APIKey: "key-a"}, {Name: "b", APIKey: "key-b"}})
+	client := NewCCClientWithPool(pool, srv.URL)
+
+	for i := 0; i < authErrorThreshold+1; i++ {
+		_, _, err := client.Send(context.Background(), &ChatRequest{Model: "auto", Messages: []Message{{Role: "user", Content: TextContent("hi")}}})
+		var upstreamErr *upstreamAPIError
+		if !errors.As(err, &upstreamErr) || upstreamErr.Status != http.StatusNotFound || upstreamErr.Code != "model_not_found" {
+			t.Fatalf("want 404 model_not_found, got %v", err)
+		}
+	}
+	if calls != authErrorThreshold+1 {
+		t.Fatalf("an unknown model must not fail over: %d upstream calls for %d requests", calls, authErrorThreshold+1)
+	}
+	for _, key := range []string{"key-a", "key-b"} {
+		if v := pool.Get(accountID(key)).View(); v.AuthFailures != 0 || v.LastError != "" {
+			t.Fatalf("account %s blamed for the caller's model: %+v", key, v)
+		}
+	}
+}
+
+func TestIsUnknownModelError(t *testing.T) {
+	for _, tc := range []struct {
+		err  *upstreamAPIError
+		want bool
+	}{
+		{&upstreamAPIError{Status: 403, Message: "Model/provider not recognized: anthropic:auto"}, true},
+		{&upstreamAPIError{Status: 404, Code: "model_not_found"}, true},
+		{&upstreamAPIError{Status: 403, Message: "invalid api key"}, false},
+		{&upstreamAPIError{Status: 500, Message: "unknown model"}, false},
+	} {
+		if got := isUnknownModelError(tc.err); got != tc.want {
+			t.Fatalf("isUnknownModelError(%+v) = %v", tc.err, got)
+		}
+		if tc.want && shouldFailover(tc.err) {
+			t.Fatalf("unknown model must not fail over: %+v", tc.err)
+		}
+	}
+}

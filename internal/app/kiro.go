@@ -166,8 +166,32 @@ func NewKiroProvider(cfg KiroConfig) *KiroProvider {
 }
 
 // Owns reports whether model is routed to Kiro rather than Command Code.
+//
+// Besides kiro/<id>, a bare Kiro id (such as "auto") is accepted when the
+// Command Code catalog does not list it: some clients treat "kiro/auto" as
+// provider "kiro" plus model "auto" and send only the model. Command Code
+// wins any name both offer, and with no catalog loaded yet nothing bare is
+// claimed, so routing never guesses.
 func (p *KiroProvider) Owns(model string) bool {
-	return p != nil && strings.HasPrefix(model, kiroModelPrefix)
+	if p == nil {
+		return false
+	}
+	if strings.HasPrefix(model, kiroModelPrefix) {
+		return true
+	}
+	if _, ok := p.upstreamModel(model); !ok {
+		return false
+	}
+	catalog := getModelCatalog()
+	if len(catalog) == 0 {
+		return false
+	}
+	for _, m := range catalog {
+		if m.ID == model {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *KiroProvider) upstreamModel(model string) (string, bool) {

@@ -328,6 +328,18 @@ func (c *CCClient) Send(ctx context.Context, req *ChatRequest) (*http.Response, 
 			acct.RecordSuccess()
 			return resp, acct, nil
 		}
+		// An unknown model is the caller's mistake, not the account's: every
+		// account would reject it the same way, and counting it as a 403
+		// would flag healthy accounts as suspect.
+		var upstreamErr *upstreamAPIError
+		if errors.As(err, &upstreamErr) && isUnknownModelError(upstreamErr) {
+			return nil, acct, &upstreamAPIError{
+				Status:  http.StatusNotFound,
+				Type:    "invalid_request_error",
+				Code:    "model_not_found",
+				Message: fmt.Sprintf("model %q is not available", req.Model),
+			}
+		}
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			acct.RecordFailure(err)
 		}
@@ -390,6 +402,9 @@ func shouldFailover(err error) bool {
 	}
 	var upstreamErr *upstreamAPIError
 	if errors.As(err, &upstreamErr) {
+		if isUnknownModelError(upstreamErr) {
+			return false
+		}
 		switch upstreamErr.Status {
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout, http.StatusTooManyRequests:
 			return true
@@ -399,6 +414,32 @@ func shouldFailover(err error) bool {
 		return upstreamErr.Status >= http.StatusInternalServerError
 	}
 	return true
+}
+
+// isUnknownModelError recognizes Command Code rejecting the model name
+// itself. Upstream answers 403 "Model/provider not recognized: <provider>:<id>"
+// for an id it cannot route, which would otherwise look like an auth failure.
+func isUnknownModelError(err *upstreamAPIError) bool {
+	if err == nil {
+		return false
+	}
+	switch err.Status {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound:
+	default:
+		return false
+	}
+	haystack := strings.ToLower(err.Code + " " + err.Message)
+	for _, marker := range []string{
+		"model/provider not recognized",
+		"model_not_found",
+		"model not found",
+		"unknown model",
+	} {
+		if strings.Contains(haystack, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func isAccountCreditOrPlanError(err *upstreamAPIError) bool {
