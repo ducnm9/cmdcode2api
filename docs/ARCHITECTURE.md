@@ -271,7 +271,15 @@ cục bộ. Mỗi flow thành công **append** một account; key trùng là no-
   `session/request_permission` luôn bị từ chối; method khác trả `-32601`.
 - Header SSE chỉ gửi khi có delta đầu tiên, nên lỗi trước đó vẫn là HTTP error
   chuẩn OpenAI (cùng tinh thần bất biến "failover trước byte đầu").
-- Giới hạn: chỉ text, không client tools, usage token = 0 (Kiro tính credit).
+- Giới hạn: chỉ text, usage token = 0 (Kiro tính credit).
+- Client tools được giả lập (`kiro_tools.go`): `kiroResolveTools` áp
+  `tool_choice` giống đường Command Code (`applyToolChoice`), rồi danh sách tool
+  và format gọi được nối vào prompt của agent. `kiroToolFilter` giữ lại phần
+  text có thể là đầu marker `<tool_calls>`, nên marker không bao giờ lọt ra
+  stream. Khi kết thúc lượt, khối được parse thành `tool_calls` và trả
+  `finish_reason: tool_calls`; nếu parse lỗi hoặc tên tool lạ thì trả lại
+  nguyên văn dưới dạng content. Lịch sử tool call và kết quả `tool` được phát
+  lại trong transcript theo đúng format đó.
 - Trạng thái (`kiro_status.go`): `kiroStats` đếm request, lỗi, credit và
   thời điểm thành công/lỗi gần nhất (chỉ trong bộ nhớ); `Run` ghi qua `defer`,
   client hủy (`context.Canceled`) không tính là lỗi. `GET /admin/api/kiro`

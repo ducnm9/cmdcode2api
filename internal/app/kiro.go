@@ -193,6 +193,7 @@ type kiroTurn struct {
 type kiroResult struct {
 	stopReason string
 	credits    float64 // Kiro bills credits, not tokens
+	toolCalls  int     // emulated tool calls returned to the client
 }
 
 // Run executes one prompt turn. onDelta is called on the caller's goroutine,
@@ -601,23 +602,40 @@ func kiroPromptFromMessages(msgs []Message) (system, prompt string, err error) {
 	if len(convo) == 1 && convo[0].Role == "user" {
 		return system, convo[0].Content.PlainText(), nil
 	}
+	// Tool results carry only an id; the name comes from the assistant turn
+	// that made the call, so the model can tell parallel results apart.
+	toolNames := map[string]string{}
+	for _, m := range convo {
+		for _, c := range m.ToolCalls {
+			toolNames[c.ID] = c.Function.Name
+		}
+	}
 	var b strings.Builder
-	b.WriteString("The following is a conversation transcript. Reply as the assistant to the final user message. Do not repeat the transcript.\n\n")
+	b.WriteString("The following is a conversation transcript. Write the assistant's next reply. Do not repeat the transcript.\n\n")
 	for _, m := range convo {
 		text := m.Content.PlainText()
-		if text == "" {
-			continue
-		}
-		var label string
 		switch m.Role {
 		case "assistant":
-			label = "Assistant"
+			if len(m.ToolCalls) > 0 {
+				text = strings.TrimSpace(text + "\n" + kiroRenderToolCalls(m.ToolCalls))
+			}
+			if text != "" {
+				fmt.Fprintf(&b, "### Assistant\n%s\n\n", text)
+			}
 		case "tool":
-			label = "Tool result"
+			if text == "" {
+				text = "(no output)"
+			}
+			label := "Tool result"
+			if name := toolNames[m.ToolCallID]; name != "" {
+				label += " (" + name + ")"
+			}
+			fmt.Fprintf(&b, "### %s\n%s\n\n", label, text)
 		default:
-			label = "User"
+			if text != "" {
+				fmt.Fprintf(&b, "### User\n%s\n\n", text)
+			}
 		}
-		fmt.Fprintf(&b, "### %s\n%s\n\n", label, text)
 	}
 	return system, strings.TrimRight(b.String(), "\n"), nil
 }

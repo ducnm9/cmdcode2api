@@ -132,9 +132,22 @@ func TestKiroHelperProcess(t *testing.T) {
 
 			update("agent_thought_chunk", "thinking")
 			update("tool_call", "ignored")
-			update("agent_message_chunk", fmt.Sprintf("engine=%s model=%s tools=%d system=%q ", engine, agent.Model, len(agent.Tools), agent.Prompt))
-			update("agent_message_chunk", fmt.Sprintf("permission=%v ", outcome["optionId"]))
-			update("agent_message_chunk", fmt.Sprintf("prompt_len=%d", len(text)))
+			switch mode {
+			case "toolcall":
+				// The marker is split across chunks, as a model stream would.
+				if !strings.Contains(agent.Prompt, `"name":"get_weather"`) {
+					update("agent_message_chunk", "tool catalog missing from agent prompt")
+					break
+				}
+				update("agent_message_chunk", "Checking. <tool_")
+				update("agent_message_chunk", "calls>\n[{\"name\":\"get_weather\",\"arguments\":{\"city\": \"Hanoi\"}}]\n</tool_calls>")
+			case "badtool":
+				update("agent_message_chunk", "<tool_calls>not json</tool_calls>")
+			default:
+				update("agent_message_chunk", fmt.Sprintf("engine=%s model=%s tools=%d system=%q ", engine, agent.Model, len(agent.Tools), agent.Prompt))
+				update("agent_message_chunk", fmt.Sprintf("permission=%v ", outcome["optionId"]))
+				update("agent_message_chunk", fmt.Sprintf("prompt_len=%d", len(text)))
+			}
 			for _, kind := range []string{"turn_completion", "session_usage"} {
 				send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
 					"sessionId": "s1",
@@ -236,7 +249,8 @@ func TestKiroErrors(t *testing.T) {
 		{"crash", "crash", `{"model":"kiro/auto","messages":[{"role":"user","content":"hi"}]}`, 502, "kiro_exited"},
 		{"agent not activated", "nomode", `{"model":"kiro/auto","stream":true,"messages":[{"role":"user","content":"hi"}]}`, 502, "kiro_error"},
 		{"unknown model", "", `{"model":"kiro/nope","messages":[{"role":"user","content":"hi"}]}`, 404, ""},
-		{"tools", "", `{"model":"kiro/auto","tools":[{"type":"function","function":{"name":"f"}}],"messages":[{"role":"user","content":"hi"}]}`, 400, ""},
+		{"unknown tool_choice", "", `{"model":"kiro/auto","tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":{"type":"function","function":{"name":"g"}},"messages":[{"role":"user","content":"hi"}]}`, 400, ""},
+		{"unnamed tool", "", `{"model":"kiro/auto","tools":[{"type":"function","function":{"name":""}}],"messages":[{"role":"user","content":"hi"}]}`, 400, ""},
 		{"image", "", `{"model":"kiro/auto","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}`, 400, ""},
 	}
 	for _, tc := range cases {
