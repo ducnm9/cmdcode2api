@@ -56,10 +56,9 @@ func handleKiroChat(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, 
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "messages is required")
 		return
 	}
-	// Kiro runs its own agent tools and cannot hand tool calls back to the
-	// client, so accepting client tools would silently ignore them.
-	if len(req.Tools) > 0 {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "tools are not supported for kiro models")
+	tools, err := kiroResolveTools(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
 	if req.N != nil && *req.N > 1 {
@@ -72,7 +71,7 @@ func handleKiroChat(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, 
 		return
 	}
 
-	turn := kiroTurn{model: model, system: system, prompt: prompt}
+	turn := kiroTurn{model: model, system: kiroSystemWithTools(system, tools), prompt: prompt}
 	// Kiro reports credits, not tokens, so only the request count is real;
 	// credits are logged per turn instead.
 	defer usage.Record(0, 0, 0, 0)
@@ -80,15 +79,18 @@ func handleKiroChat(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, 
 	var res kiroResult
 	if req.Stream {
 		includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
-		res = kiroStream(w, r, kiro, turn, req.Model, cfg, includeUsage)
+		res = kiroStream(w, r, kiro, turn, tools, req.Model, cfg, includeUsage)
 	} else {
-		res = kiroNonStream(w, r, kiro, turn, req.Model, cfg)
+		res = kiroNonStream(w, r, kiro, turn, tools, req.Model, cfg)
 	}
-	log.Printf("%s model=%s stream=%t stop=%s credits=%.4f", colorize("[KIRO]", ansiBlue),
-		sanitizeLogField(model), req.Stream, sanitizeLogField(res.stopReason), res.credits)
+	log.Printf("%s model=%s stream=%t tools=%d tool_calls=%d stop=%s credits=%.4f", colorize("[KIRO]", ansiBlue),
+		sanitizeLogField(model), req.Stream, len(req.Tools), res.toolCalls, sanitizeLogField(res.stopReason), res.credits)
+	if tools != nil && tools.required && res.toolCalls == 0 && res.stopReason != "" {
+		log.Printf("%s tool_choice required a tool call but the reply had none", colorize("[KIRO]", ansiYellow))
+	}
 }
 
-func kiroStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, turn kiroTurn, clientModel string, cfg *Config, includeUsage bool) kiroResult {
+func kiroStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, turn kiroTurn, tools *kiroToolSet, clientModel string, cfg *Config, includeUsage bool) kiroResult {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "server_error", "streaming not supported")
@@ -116,13 +118,22 @@ func kiroStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, turn
 		writeSSE(w, flusher, chunk(StreamDelta{Role: "assistant"}, nil))
 	}
 
+	var filter kiroToolFilter
 	res, err := kiro.Run(r.Context(), turn, func(d kiroDelta) error {
-		start()
-		delta := StreamDelta{Content: d.text}
 		if d.reasoning {
-			delta = StreamDelta{ReasoningContent: d.text}
+			start()
+			writeSSE(w, flusher, chunk(StreamDelta{ReasoningContent: d.text}, nil))
+			return nil
 		}
-		writeSSE(w, flusher, chunk(delta, nil))
+		text := d.text
+		if tools.active() {
+			text = filter.Push(text)
+		}
+		if text == "" {
+			return nil
+		}
+		start()
+		writeSSE(w, flusher, chunk(StreamDelta{Content: text}, nil))
 		return nil
 	})
 	if err != nil {
@@ -137,6 +148,20 @@ func kiroStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, turn
 
 	start()
 	finish := kiroFinishReason(res.stopReason)
+	if tools.active() {
+		rest, calls := filter.Finish(tools)
+		if rest != "" {
+			writeSSE(w, flusher, chunk(StreamDelta{Content: rest}, nil))
+		}
+		for i, c := range calls {
+			fn := c.Function
+			writeSSE(w, flusher, chunk(StreamDelta{ToolCalls: []StreamToolCall{{Index: i, ID: c.ID, Type: c.Type, Function: &fn}}}, nil))
+		}
+		if len(calls) > 0 {
+			res.toolCalls = len(calls)
+			finish = "tool_calls"
+		}
+	}
 	writeSSE(w, flusher, chunk(StreamDelta{}, &finish))
 	if includeUsage {
 		writeSSE(w, flusher, ChatStreamChunk{
@@ -152,7 +177,7 @@ func kiroStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, turn
 	return res
 }
 
-func kiroNonStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, turn kiroTurn, clientModel string, cfg *Config) kiroResult {
+func kiroNonStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, turn kiroTurn, tools *kiroToolSet, clientModel string, cfg *Config) kiroResult {
 	var text, reasoning strings.Builder
 	res, err := kiro.Run(r.Context(), turn, func(d kiroDelta) error {
 		if d.reasoning {
@@ -166,13 +191,29 @@ func kiroNonStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, t
 		writeKiroError(w, err)
 		return res
 	}
-	msg := Message{Role: "assistant", Content: TextContent(text.String()), ReasoningContent: reasoning.String()}
+	content := text.String()
+	finish := kiroFinishReason(res.stopReason)
+	var calls []ToolCall
+	if tools.active() {
+		var filter kiroToolFilter
+		head := filter.Push(content)
+		rest, parsed := filter.Finish(tools)
+		content, calls = head+rest, parsed
+		if len(calls) > 0 {
+			res.toolCalls = len(calls)
+			finish = "tool_calls"
+		}
+	}
+	msg := Message{Role: "assistant", Content: TextContent(content), ReasoningContent: reasoning.String(), ToolCalls: calls}
+	if content == "" && len(calls) > 0 {
+		msg.Content = MessageContent{} // OpenAI sends null content beside tool calls
+	}
 	out := ChatResponse{
 		ID:      genStreamID(),
 		Object:  "chat.completion",
 		Created: time.Now().Unix(),
 		Model:   clientModel,
-		Choices: []Choice{{Index: 0, Message: msg, FinishReason: kiroFinishReason(res.stopReason)}},
+		Choices: []Choice{{Index: 0, Message: msg, FinishReason: finish}},
 	}
 	if cfg.Debug {
 		raw, _ := json.Marshal(out)
