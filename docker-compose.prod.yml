@@ -26,8 +26,22 @@ services:
     # --host 0.0.0.0 is already the image default; serving on :11434.
     # WebUI: http://<host>:11434/webui (admin password printed in logs on
     # first start when ./data is empty).
+    # Join the reverse proxy's network so Caddy reaches the gateway by its
+    # container name (cmdcode2api:11434). Declaring it here replaces a manual
+    # `docker network connect proxy-caddy cmdcode2api`, which is lost every
+    # time a deploy recreates the container. "default" keeps the project
+    # network, and the published port keeps working as before.
+    networks:
+      - default
+      - proxy-caddy
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
+
+networks:
+  # Owned by the Caddy stack on the VPS; compose only attaches to it and
+  # never creates or removes it. `up` fails if it does not exist.
+  proxy-caddy:
+    external: true

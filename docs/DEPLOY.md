@@ -25,6 +25,13 @@ Cần cài sẵn một lần:
 - Docker Engine + plugin `docker compose` (v2).
 - Một thư mục triển khai, ví dụ `/srv/cmdcode2api`, user deploy có quyền ghi và
   chạy được `docker` (nằm trong group `docker` hoặc dùng sudo-less setup).
+- Docker network **`proxy-caddy`** của reverse proxy Caddy. `docker-compose.prod.yml`
+  khai báo nó là `external`, nên container tự tham gia network này mỗi lần
+  deploy (thay cho lệnh tay `docker network connect proxy-caddy cmdcode2api`,
+  vốn bị mất khi deploy tạo lại container). Caddy gọi gateway qua
+  `cmdcode2api:11434`. Compose không tạo network này: nếu chưa có thì
+  `docker compose up` báo lỗi `network proxy-caddy declared as external, but
+  could not be found`.
 
 ```bash
 # trên VPS, chạy một lần
