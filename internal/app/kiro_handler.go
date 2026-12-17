@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -65,32 +66,56 @@ func handleKiroChat(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, 
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "n > 1 is not supported for kiro models")
 		return
 	}
-	system, prompt, err := kiroPromptFromMessages(req.Messages)
+	// A listener that cannot start degrades to text emulation rather than
+	// failing every tool request.
+	native := tools.active() && kiro.native != nil && kiro.native.start() == nil
+	render := kiroRenderToolCalls
+	if native {
+		render = kiroRenderNativeToolCalls
+	}
+	system, prompt, err := kiroPromptFromMessagesWith(req.Messages, render)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
 
-	turn := kiroTurn{model: model, system: kiroSystemWithTools(system, tools), prompt: prompt}
 	// Kiro reports credits, not tokens, so only the request count is real;
 	// credits are logged per turn instead.
 	defer usage.Record(0, 0, 0, 0)
 
+	var run kiroRunFunc
+	filter := tools // text emulation parses the reply for a tool block
+	if native {
+		filter = nil
+		turn := kiroTurn{model: model, system: kiroNativeSystem(system, tools), prompt: prompt, mcpTools: true}
+		run = func(ctx context.Context, onDelta func(kiroDelta) error) (kiroResult, error) {
+			return kiro.RunNative(ctx, req.Messages, turn, tools.tools, onDelta)
+		}
+	} else {
+		turn := kiroTurn{model: model, system: kiroSystemWithTools(system, tools), prompt: prompt}
+		run = func(ctx context.Context, onDelta func(kiroDelta) error) (kiroResult, error) {
+			return kiro.Run(ctx, turn, onDelta)
+		}
+	}
+
 	var res kiroResult
 	if req.Stream {
 		includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
-		res = kiroStream(w, r, kiro, turn, tools, req.Model, cfg, includeUsage)
+		res = kiroStream(w, r, run, filter, req.Model, cfg, includeUsage)
 	} else {
-		res = kiroNonStream(w, r, kiro, turn, tools, req.Model, cfg)
+		res = kiroNonStream(w, r, run, filter, req.Model, cfg)
 	}
-	log.Printf("%s model=%s stream=%t tools=%d tool_calls=%d stop=%s credits=%.4f %s", colorize("[KIRO]", ansiBlue),
-		sanitizeLogField(model), req.Stream, len(req.Tools), res.toolCalls, sanitizeLogField(res.stopReason), res.credits, res.timing)
+	log.Printf("%s model=%s stream=%t tools=%d native=%t tool_calls=%d stop=%s credits=%.4f %s", colorize("[KIRO]", ansiBlue),
+		sanitizeLogField(model), req.Stream, len(req.Tools), native, res.toolCalls, sanitizeLogField(res.stopReason), res.credits, res.timing)
 	if tools != nil && tools.required && res.toolCalls == 0 && res.stopReason != "" {
 		log.Printf("%s tool_choice required a tool call but the reply had none", colorize("[KIRO]", ansiYellow))
 	}
 }
 
-func kiroStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, turn kiroTurn, tools *kiroToolSet, clientModel string, cfg *Config, includeUsage bool) kiroResult {
+// kiroRunFunc runs one HTTP request's share of a Kiro turn.
+type kiroRunFunc func(ctx context.Context, onDelta func(kiroDelta) error) (kiroResult, error)
+
+func kiroStream(w http.ResponseWriter, r *http.Request, run kiroRunFunc, tools *kiroToolSet, clientModel string, cfg *Config, includeUsage bool) kiroResult {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "server_error", "streaming not supported")
@@ -119,7 +144,7 @@ func kiroStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, turn
 	}
 
 	var filter kiroToolFilter
-	res, err := kiro.Run(r.Context(), turn, func(d kiroDelta) error {
+	res, err := run(r.Context(), func(d kiroDelta) error {
 		if d.reasoning {
 			start()
 			writeSSE(w, flusher, chunk(StreamDelta{ReasoningContent: d.text}, nil))
@@ -162,6 +187,11 @@ func kiroStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, turn
 			finish = "tool_calls"
 		}
 	}
+	for i, c := range res.nativeCalls {
+		fn := c.Function
+		writeSSE(w, flusher, chunk(StreamDelta{ToolCalls: []StreamToolCall{{Index: i, ID: c.ID, Type: c.Type, Function: &fn}}}, nil))
+		finish = "tool_calls"
+	}
 	writeSSE(w, flusher, chunk(StreamDelta{}, &finish))
 	if includeUsage {
 		writeSSE(w, flusher, ChatStreamChunk{
@@ -177,9 +207,9 @@ func kiroStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, turn
 	return res
 }
 
-func kiroNonStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, turn kiroTurn, tools *kiroToolSet, clientModel string, cfg *Config) kiroResult {
+func kiroNonStream(w http.ResponseWriter, r *http.Request, run kiroRunFunc, tools *kiroToolSet, clientModel string, cfg *Config) kiroResult {
 	var text, reasoning strings.Builder
-	res, err := kiro.Run(r.Context(), turn, func(d kiroDelta) error {
+	res, err := run(r.Context(), func(d kiroDelta) error {
 		if d.reasoning {
 			reasoning.WriteString(d.text)
 		} else {
@@ -203,6 +233,10 @@ func kiroNonStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, t
 			res.toolCalls = len(calls)
 			finish = "tool_calls"
 		}
+	}
+	if len(res.nativeCalls) > 0 {
+		calls = res.nativeCalls
+		finish = "tool_calls"
 	}
 	msg := Message{Role: "assistant", Content: TextContent(content), ReasoningContent: reasoning.String(), ToolCalls: calls}
 	if content == "" && len(calls) > 0 {

@@ -153,7 +153,7 @@ func (pl *kiroPool) warm() {
 	err := pl.p.ensureHome()
 	if err == nil {
 		ctx, cancel := context.WithTimeout(pl.ctx, kiroPoolWarmTimeout)
-		s, err = pl.p.startSession(ctx, pl.ctx, kiroPoolAgent)
+		s, err = pl.p.startSession(ctx, pl.ctx, kiroPoolAgent, nil)
 		cancel()
 	}
 	pl.mu.Lock()
@@ -239,9 +239,16 @@ func (p *KiroProvider) Start() {
 	}
 }
 
-// Close stops the pool's idle kiro-cli processes.
+// Close stops the pool's idle kiro-cli processes and any parked native
+// tool turns.
 func (p *KiroProvider) Close() {
-	if p != nil && p.pool != nil {
+	if p == nil {
+		return
+	}
+	if p.pool != nil {
 		p.pool.Close()
+	}
+	if p.native != nil {
+		p.native.Close()
 	}
 }

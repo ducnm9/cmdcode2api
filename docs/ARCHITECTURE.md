@@ -288,7 +288,32 @@ cục bộ. Mỗi flow thành công **append** một account; key trùng là no-
 - Giới hạn: chỉ text, usage token = 0 (Kiro tính credit).
 - Log mỗi lượt có `kiroTiming`: `warm`, `queue` (chờ slot `max_concurrent`),
   `start`/`session` (khởi động; bằng 0 nếu dùng session có sẵn), `ttft`, `total`.
-- Client tools được giả lập (`kiro_tools.go`): `kiroResolveTools` áp
+- Client tools mặc định dùng **tool calling native** (`kiro_native.go`,
+  `native_tools`, `KIRO_NATIVE_TOOLS=false` để tắt):
+  - `kiroNativeHub` mở listener MCP (streamable HTTP, chỉ trên `127.0.0.1`,
+    cổng ngẫu nhiên). Mỗi lượt có một token trong path `/mcp/<token>`.
+  - `begin` khởi động session riêng: không dùng pool, vì Kiro đọc `tools/list`
+    ngay lúc `session/new`. Agent `gw-<hex>` chỉ có `tools: ["@gw"]` và nhận
+    `mcpServers` qua `session/new`.
+  - `drive` chạy `session/prompt` của cả lượt trong một goroutine và đẩy sự
+    kiện qua kênh `events`.
+  - `tools/call` từ Kiro bị giữ lại; sau `kiroNativeCallGrace` (để text gửi
+    qua ACP tới trước) nó thành sự kiện `call`. `next` kết thúc response bằng
+    `tool_calls`, rồi `park` lưu lượt theo `tool_call_id`.
+  - Request sau có message `tool` cuối khớp id → `resume` đưa kết quả vào MCP,
+    Kiro chạy tiếp trong cùng session.
+  - Hết hạn sau 10 phút, tối đa 16 lượt đang chờ (bỏ lượt cũ nhất). Client
+    ngắt kết nối hoặc gateway shutdown thì kill process.
+  - Permission: Kiro hỏi consent cho từng tool MCP (`allowedTools` không đủ để
+    bỏ qua). `acpConn.allowGatewayTools` chỉ bật cho session native, và chỉ
+    duyệt `allow_once` khi title là `@gw/...` và `serverName` là `gw`. Mọi
+    permission khác vẫn bị từ chối.
+  - Đo trên kiro-cli 3.11: tool gọi song song được thực thi lần lượt (mỗi lúc
+    chỉ một call chờ); tool bị giữ 150s vẫn không timeout.
+  - Lịch sử tool khi phát lại được ghi dạng ghi chú
+    (`kiroRenderNativeToolCalls`), không dùng khối `<tool_calls>`, để model có
+    tool thật không bắt chước cú pháp text.
+- Khi tắt native, client tools được giả lập (`kiro_tools.go`): `kiroResolveTools` áp
   `tool_choice` giống đường Command Code (`applyToolChoice`), rồi danh sách tool
   và format gọi được nối vào prompt của agent. `kiroToolFilter` giữ lại phần
   text có thể là đầu marker `<tool_calls>`, nên marker không bao giờ lọt ra
