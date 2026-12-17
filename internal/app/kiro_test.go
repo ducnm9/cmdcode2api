@@ -50,6 +50,7 @@ func TestKiroHelperProcess(t *testing.T) {
 		Tools  []string `json:"tools"`
 	}
 	activeMode := "vibe"
+	activeModel := "auto"
 
 	in := bufio.NewReader(os.Stdin)
 	out := bufio.NewWriter(os.Stdout)
@@ -92,6 +93,15 @@ func TestKiroHelperProcess(t *testing.T) {
 		case "session/set_config_option":
 			params, _ := msg["params"].(map[string]any)
 			value, _ := params["value"].(string)
+			if params["configId"] == "model" {
+				if mode != "nomodel" {
+					activeModel = value
+				}
+				send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"configOptions": []map[string]any{
+					{"id": "mode", "currentValue": activeMode}, {"id": "model", "currentValue": activeModel},
+				}}})
+				continue
+			}
 			// Like Kiro, only an agent that exists in HOME can become the mode.
 			data, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".kiro", "agents", value+".json"))
 			if mode != "nomode" && params["configId"] == "mode" && err == nil && json.Unmarshal(data, &agent) == nil && agent.Name == value {
@@ -105,7 +115,7 @@ func TestKiroHelperProcess(t *testing.T) {
 				{"id": "mode", "currentValue": activeMode},
 			}}})
 		case "session/prompt":
-			if !strings.HasPrefix(activeMode, kiroAgentPrefix) {
+			if !strings.HasPrefix(activeMode, kiroAgentPrefix) && activeMode != kiroPoolAgent {
 				// A real default agent would now run tools; make it loud.
 				send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -1, "message": "prompted on default agent"}})
 				continue
@@ -143,6 +153,8 @@ func TestKiroHelperProcess(t *testing.T) {
 				update("agent_message_chunk", "calls>\n[{\"name\":\"get_weather\",\"arguments\":{\"city\": \"Hanoi\"}}]\n</tool_calls>")
 			case "badtool":
 				update("agent_message_chunk", "<tool_calls>not json</tool_calls>")
+			case "pool", "nomodel":
+				update("agent_message_chunk", fmt.Sprintf("agent=%s model=%s tools=%d agent_prompt=%q prompt=%s", activeMode, activeModel, len(agent.Tools), agent.Prompt, text))
 			default:
 				update("agent_message_chunk", fmt.Sprintf("engine=%s model=%s tools=%d system=%q ", engine, agent.Model, len(agent.Tools), agent.Prompt))
 				update("agent_message_chunk", fmt.Sprintf("permission=%v ", outcome["optionId"]))
@@ -167,7 +179,22 @@ func TestKiroHelperProcess(t *testing.T) {
 
 func newTestKiroProvider(t *testing.T, mode string) *KiroProvider {
 	t.Helper()
-	p := NewKiroProvider(KiroConfig{Enabled: true, Models: []string{"auto", "kiro/claude-sonnet-4.6"}, TimeoutSeconds: 10, WorkDir: t.TempDir(), HomeDir: t.TempDir()})
+	return newTestKiroProviderPrewarm(t, mode, 0)
+}
+
+// newTestKiroProviderPrewarm builds a provider whose pool can warm: the
+// binary resolves (it is the test binary) and a key is "configured".
+func newTestKiroProviderPrewarm(t *testing.T, mode string, prewarm int) *KiroProvider {
+	t.Helper()
+	p := NewKiroProvider(KiroConfig{Enabled: true, Models: []string{"auto", "kiro/claude-sonnet-4.6"}, TimeoutSeconds: 10, WorkDir: t.TempDir(), HomeDir: t.TempDir(), Prewarm: &prewarm})
+	p.binary = os.Args[0]
+	p.getenv = func(k string) string {
+		if k == "KIRO_API_KEY" {
+			return "test-key"
+		}
+		return ""
+	}
+	t.Cleanup(p.Close)
 	p.newCmd = func(ctx context.Context, _ string, args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestKiroHelperProcess$", "--"}, args...)...)
 		cmd.Env = append(os.Environ(), "GO_KIRO_HELPER=1", "GO_KIRO_MODE="+mode)

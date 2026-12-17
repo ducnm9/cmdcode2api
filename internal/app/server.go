@@ -216,6 +216,8 @@ func runServer(cc *CCClient, cfg *Config, usage *UsageTracker, ring *logRing) er
 	})
 	kiro := NewKiroProvider(kiroConfigWithEnv(cfg.Kiro, os.Getenv))
 	logKiroStartup(kiro)
+	kiro.Start()
+	defer kiro.Close()
 	mux.HandleFunc("/v1/chat/completions", kiroDispatch(kiro, cfg, usage, handleChatCompletions(cc, cfg, usage)))
 	mux.HandleFunc("/v1/models", handleModelsWithPool(cfg, pool, quotas, kiro.ModelInfos()...))
 	mux.HandleFunc("POST /v1/web-search", handleWebSearch(cc))

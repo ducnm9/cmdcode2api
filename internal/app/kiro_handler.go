@@ -83,8 +83,8 @@ func handleKiroChat(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, 
 	} else {
 		res = kiroNonStream(w, r, kiro, turn, tools, req.Model, cfg)
 	}
-	log.Printf("%s model=%s stream=%t tools=%d tool_calls=%d stop=%s credits=%.4f", colorize("[KIRO]", ansiBlue),
-		sanitizeLogField(model), req.Stream, len(req.Tools), res.toolCalls, sanitizeLogField(res.stopReason), res.credits)
+	log.Printf("%s model=%s stream=%t tools=%d tool_calls=%d stop=%s credits=%.4f %s", colorize("[KIRO]", ansiBlue),
+		sanitizeLogField(model), req.Stream, len(req.Tools), res.toolCalls, sanitizeLogField(res.stopReason), res.credits, res.timing)
 	if tools != nil && tools.required && res.toolCalls == 0 && res.stopReason != "" {
 		log.Printf("%s tool_choice required a tool call but the reply had none", colorize("[KIRO]", ansiYellow))
 	}

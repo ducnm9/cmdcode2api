@@ -39,6 +39,9 @@ COPY --from=kiro /out/ /usr/local/bin/
 # survive container replacement.
 WORKDIR /data
 VOLUME /data
+# kiro-cli unpacks a ~420 MB runtime into its HOME on first launch. Keeping
+# that HOME on the /data volume means a redeploy does not pay for it again.
+ENV KIRO_HOME_DIR=/data/kiro-home
 EXPOSE 11434
 
 # --host 0.0.0.0 makes the gateway reachable from outside the container;
