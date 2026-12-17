@@ -23,4 +23,7 @@ services:
       - "11434:11434"
     volumes:
       - ./data:/data
+    # Uncomment to serve kiro/* models (also set kiro.enabled in config.yaml).
+    # environment:
+    #   - KIRO_API_KEY=${KIRO_API_KEY}
     # WebUI: http://<host>:11434/webui

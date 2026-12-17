@@ -214,8 +214,10 @@ func runServer(cc *CCClient, cfg *Config, usage *UsageTracker, ring *logRing) er
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"status":"ok"}`)
 	})
-	mux.HandleFunc("/v1/chat/completions", handleChatCompletions(cc, cfg, usage))
-	mux.HandleFunc("/v1/models", handleModelsWithPool(cfg, pool, quotas))
+	kiro := NewKiroProvider(kiroConfigWithEnv(cfg.Kiro, os.Getenv))
+	logKiroStartup(kiro)
+	mux.HandleFunc("/v1/chat/completions", kiroDispatch(kiro, cfg, usage, handleChatCompletions(cc, cfg, usage)))
+	mux.HandleFunc("/v1/models", handleModelsWithPool(cfg, pool, quotas, kiro.ModelInfos()...))
 	mux.HandleFunc("POST /v1/web-search", handleWebSearch(cc))
 	mux.HandleFunc("POST /v1/web-fetch", handleWebFetch(cc))
 	mux.HandleFunc("/usage", func(w http.ResponseWriter, r *http.Request) {

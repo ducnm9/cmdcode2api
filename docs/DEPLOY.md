@@ -15,7 +15,8 @@ File liên quan:
 
 - `.github/workflows/ci.yml` — job `docker` (publish GHCR) và `deploy` (SSH).
 - `docker-compose.prod.yml` — compose chạy trên VPS, image lấy từ biến `IMAGE`.
-- `Dockerfile` — build static binary → alpine, dữ liệu ở `/data`.
+- `Dockerfile` — build static binary → debian-slim (kèm `kiro-cli`), dữ liệu ở `/data`.
+  Muốn dùng model `kiro/*`, tạo secret `KIRO_API_KEY` (xem mục 2).
 
 ## 1. Điều kiện trên VPS
 
@@ -47,6 +48,11 @@ Tạo tại **Settings → Secrets and variables → Actions → New repository 
 | `VPS_PATH` | thư mục triển khai trên VPS | `/srv/cmdcode2api` |
 | `GHCR_USERNAME` | username GitHub (chủ package) | `ducnm9` |
 | `GHCR_TOKEN` | PAT (classic) scope `read:packages` | `ghp_…` |
+| `KIRO_API_KEY` | *(tùy chọn)* API key Kiro; có secret này thì bật model `kiro/*` | `ksk_…` |
+
+`KIRO_API_KEY` được job deploy ghi vào `.env` trên VPS (quyền `600`) kèm
+`KIRO_ENABLED=true`. `.env` bị ghi lại mỗi lần deploy, nên **đừng sửa tay** file
+này trên VPS: đổi hoặc xóa secret rồi deploy lại. Không có secret thì Kiro tắt.
 
 Vì GHCR package để **private**, VPS phải `docker login ghcr.io` trước khi pull —
 đó là lý do cần `GHCR_USERNAME` + `GHCR_TOKEN`. Token chỉ cần quyền đọc package.

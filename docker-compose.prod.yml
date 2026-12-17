@@ -18,6 +18,11 @@ services:
       - "11434:11434"
     volumes:
       - ./data:/data
+    # Kiro backend (kiro/* models). The CI deploy writes both into .env from
+    # the KIRO_API_KEY repository secret; without it Kiro stays disabled.
+    environment:
+      - KIRO_API_KEY=${KIRO_API_KEY:-}
+      - KIRO_ENABLED=${KIRO_ENABLED:-}
     # --host 0.0.0.0 is already the image default; serving on :11434.
     # WebUI: http://<host>:11434/webui (admin password printed in logs on
     # first start when ./data is empty).

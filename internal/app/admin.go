@@ -87,7 +87,9 @@ func poolAllowedModels(pool *AccountPool, quota *QuotaService, catalog []ModelIn
 
 // handleModelsWithPool serves /v1/models filtered by catalog hidden flags,
 // config exposure rules, and the enabled-account plan intersection.
-func handleModelsWithPool(cfg *Config, pool *AccountPool, quota *QuotaService) http.HandlerFunc {
+// extra models (the Kiro backend) are appended as-is: they are not part of
+// the Command Code catalog, so its expose/exclude and plan filters do not apply.
+func handleModelsWithPool(cfg *Config, pool *AccountPool, quota *QuotaService, extra ...ModelInfo) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		catalog := getModelCatalog()
 		allowed := poolAllowedModels(pool, quota, catalog)
@@ -104,6 +106,7 @@ func handleModelsWithPool(cfg *Config, pool *AccountPool, quota *QuotaService) h
 			}
 			filtered = append(filtered, m)
 		}
+		filtered = append(filtered, extra...)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(ModelList{Object: "list", Data: filtered})
 	}

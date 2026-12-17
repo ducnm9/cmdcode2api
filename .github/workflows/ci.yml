@@ -124,12 +124,14 @@ jobs:
         uses: appleboy/ssh-action@v1.2.0
         env:
           IMAGE_REF: ${{ steps.image.outputs.ref }}
+          # Optional: when set, the Kiro backend (kiro/* models) is enabled.
+          KIRO_API_KEY: ${{ secrets.KIRO_API_KEY }}
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT }}
-          envs: IMAGE_REF
+          envs: IMAGE_REF,KIRO_API_KEY
           script_stop: true
           script: |
             set -euo pipefail
@@ -138,7 +140,18 @@ jobs:
             # token is a classic PAT with read:packages scope (never printed).
             echo "${{ secrets.GHCR_TOKEN }}" | docker login ghcr.io -u "${{ secrets.GHCR_USERNAME }}" --password-stdin
             mv -f docker-compose.prod.yml docker-compose.yml
-            printf 'IMAGE=%s\n' "$IMAGE_REF" > .env
+            # .env is rewritten on every deploy, so secrets live in GitHub,
+            # not on the VPS. It holds the Kiro key, hence owner-only access;
+            # the value is single-quoted so compose never interpolates it.
+            umask 077
+            {
+              printf 'IMAGE=%s\n' "$IMAGE_REF"
+              if [ -n "${KIRO_API_KEY:-}" ]; then
+                printf "KIRO_API_KEY='%s'\n" "$KIRO_API_KEY"
+                printf 'KIRO_ENABLED=true\n'
+              fi
+            } > .env
+            chmod 600 .env
             docker compose pull
             docker compose up -d
             # Drop the dangling previous image to keep the VPS disk lean.
