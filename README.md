@@ -207,6 +207,8 @@ How it works and what it does not do:
 - Kiro bills credits rather than tokens, so `usage` is always zero and only the request count is recorded. Credits per turn are written to the log (`[KIRO] ... credits=0.0123`). Kiro requests are not part of the Command Code account rotation, quota, or WebUI.
 - `kiro-cli` 3.x needs glibc 2.26 or newer, which is why the runtime image is Debian-based.
 
+The WebUI Overview tab shows a **Kiro backend** card with this status (see `GET /admin/api/kiro`).
+
 Errors use the OpenAI shape: `503 kiro_unavailable` (binary missing), `503 kiro_auth_required` (`KIRO_API_KEY` missing or invalid), `502 kiro_exited` / `kiro_error` (agent failure).
 
 ## Client keys
@@ -278,13 +280,21 @@ DELETE /admin/api/keys/{id}
 GET    /admin/api/settings
 PUT    /admin/api/settings
 GET    /admin/api/logs?after=SEQ
+GET    /admin/api/kiro                 Kiro backend status (see below)
 POST   /admin/api/oauth/start
 POST   /admin/api/oauth/complete   {"callback_url": "<the full link the browser lands on after the redirect>"}
 GET    /admin/api/oauth/status
 POST   /admin/api/oauth/cancel
 ```
 
-`GET /admin/api/accounts` includes a nested `quota` object per account, a `boosted` object (`plan`, `pool_credits`, `standard_usd`, `standard_models`, `models[]` with `allowance_usd` / `factor` / `remaining_usd` / `five_hour_usd` / `weekly_usd`, plus the catalog source and capture date), and `available_models` / `available_model_count` computed from the account's plan and credits; `GET /admin/api/models` returns model capability/plan metadata (`category`, `minimum_plan`, `max_output_tokens`, `vision`, `thinking`, `zdr`, `hidden`, `in_plan_intersection`) plus top-level `plan_intersection_active` and `plan_intersection_count`; `GET /admin/api/overview` includes a `quotas` summary (`synced`, `exceeded`, `low_balance`, `last_checked_at`).
+`GET /admin/api/accounts` includes a nested `quota` object per account, a `boosted` object (`plan`, `pool_credits`, `standard_usd`, `standard_models`, `models[]` with `allowance_usd` / `factor` / `remaining_usd` / `five_hour_usd` / `weekly_usd`, plus the catalog source and capture date), and `available_models` / `available_model_count` computed from the account's plan and credits; `GET /admin/api/models` returns model capability/plan metadata (`category`, `minimum_plan`, `max_output_tokens`, `vision`, `thinking`, `zdr`, `hidden`, `in_plan_intersection`) plus top-level `plan_intersection_active` and `plan_intersection_count`; `GET /admin/api/overview` includes a `quotas` summary (`synced`, `exceeded`, `low_balance`, `last_checked_at`). `GET /admin/api/kiro` returns the Kiro backend state shown on the Overview tab:
+- `state`: one of `disabled`, `unavailable` (kiro-cli not on PATH), `no_key`, `error` (the latest request failed) or `ready`.
+- kiro-cli `binary`, `binary_path` and `version`.
+- `api_key_configured`: whether `KIRO_API_KEY` is set. The value itself is never returned.
+- `models`, `active` / `max_concurrent` processes, `requests`, `failures`, `credits`.
+- `last_success_at`, `last_error` / `last_error_at`, and `home_dir`.
+
+These counters are in memory only and reset on restart.
 
 ## HTTP API
 

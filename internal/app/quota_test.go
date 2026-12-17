@@ -714,7 +714,7 @@ func newQuotaAdminTestEnv(t *testing.T) (*httptest.Server, *AccountPool, *UsageT
 	quotas := NewQuotaService(cc, pool, usage)
 
 	mux := http.NewServeMux()
-	registerAdminRoutes(mux, cc, pool, keys, cfg, usage, ring, quotas)
+	registerAdminRoutes(mux, cc, pool, keys, cfg, usage, ring, quotas, nil)
 	root := http.NewServeMux()
 	root.HandleFunc("POST /admin/api/oauth/callback", handleWebOAuthCallback())
 	root.Handle("/admin/", adminAuth(cfg, nil)(mux))

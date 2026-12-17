@@ -43,7 +43,7 @@ func newAdminTestEnv(t *testing.T) (*httptest.Server, *AccountPool, *ClientKeyPo
 	quotas := NewQuotaService(cc, pool, usage)
 
 	mux := http.NewServeMux()
-	registerAdminRoutes(mux, cc, pool, keys, cfg, usage, ring, quotas)
+	registerAdminRoutes(mux, cc, pool, keys, cfg, usage, ring, quotas, nil)
 	// Mirror runServer: the public OAuth callback lives outside adminAuth.
 	root := http.NewServeMux()
 	root.HandleFunc("POST /admin/api/oauth/callback", handleWebOAuthCallback())

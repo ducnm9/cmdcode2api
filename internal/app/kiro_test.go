@@ -26,6 +26,12 @@ func TestKiroHelperProcess(t *testing.T) {
 		return
 	}
 	defer os.Exit(0)
+	for _, a := range os.Args {
+		if a == "--version" {
+			fmt.Println("kiro-cli 9.9.9")
+			return
+		}
+	}
 	mode := os.Getenv("GO_KIRO_MODE")
 	engine := ""
 	for i, a := range os.Args {

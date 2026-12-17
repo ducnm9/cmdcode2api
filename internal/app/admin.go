@@ -16,7 +16,7 @@ import (
 
 // registerAdminRoutes wires the admin JSON API used by the WebUI. It must be
 // mounted behind adminAuth.
-func registerAdminRoutes(mux *http.ServeMux, cc *CCClient, pool *AccountPool, keys *ClientKeyPool, cfg *Config, usage *UsageTracker, ring *logRing, quotas *QuotaService) {
+func registerAdminRoutes(mux *http.ServeMux, cc *CCClient, pool *AccountPool, keys *ClientKeyPool, cfg *Config, usage *UsageTracker, ring *logRing, quotas *QuotaService, kiro *KiroProvider) {
 	mux.HandleFunc("GET /admin/api/overview", handleAdminOverview(cfg, pool, keys, usage))
 	mux.HandleFunc("GET /admin/api/accounts", handleAdminAccountsList(pool, usage))
 	mux.HandleFunc("POST /admin/api/accounts", handleAdminAccountAdd(pool, cfg, usage, quotas))
@@ -36,6 +36,7 @@ func registerAdminRoutes(mux *http.ServeMux, cc *CCClient, pool *AccountPool, ke
 	mux.HandleFunc("GET /admin/api/settings", handleAdminSettingsGet(cfg))
 	mux.HandleFunc("PUT /admin/api/settings", handleAdminSettingsPut(cfg, cc, pool))
 	mux.HandleFunc("GET /admin/api/logs", handleAdminLogs(ring))
+	mux.HandleFunc("GET /admin/api/kiro", handleAdminKiro(kiro))
 	mux.HandleFunc("POST /admin/api/oauth/start", handleAdminOAuthStart(pool, cfg, quotas))
 	mux.HandleFunc("GET /admin/api/oauth/status", handleAdminOAuthStatus(pool))
 	mux.HandleFunc("POST /admin/api/oauth/complete", handleAdminOAuthComplete(pool, cfg, quotas))
