@@ -54,6 +54,15 @@ var translations = map[Lang]map[string]string{
 		"All-accounts plan intersection":              "Giao các gói của mọi tài khoản",
 		"Extra usage":                                 "Mức dùng bổ sung",
 
+		// Kiro status card (last error)
+		"kiro-cli could not be started on the gateway":                   "Không khởi động được kiro-cli trên gateway",
+		"kiro-cli exited before finishing the turn":                      "kiro-cli thoát trước khi trả lời xong",
+		"kiro-cli is not authenticated on the gateway: set KIRO_API_KEY": "kiro-cli chưa được xác thực trên gateway: hãy đặt KIRO_API_KEY",
+		"kiro-cli returned no session id":                                "kiro-cli không trả về session id",
+		"kiro-cli did not activate the gateway agent":                    "kiro-cli không kích hoạt agent của gateway",
+		"kiro request timed out":                                         "Yêu cầu Kiro bị quá thời gian",
+		"kiro request failed":                                            "Yêu cầu Kiro thất bại",
+
 		// client keys
 		"key not found":                        "Không tìm thấy khóa",
 		"a key with this value already exists": "Đã tồn tại khóa với giá trị này",
@@ -103,6 +112,7 @@ var wrapped = map[Lang]map[string]string{
 		"start callback server: ":                  "Khởi động máy chủ callback thất bại: ",
 		"authorization canceled: ":                 "Ủy quyền bị hủy: ",
 		"OAuth timed out after ":                   "OAuth hết thời gian chờ sau ",
+		"kiro error: ":                             "Lỗi Kiro: ",
 		"decode response: ":                        "Giải mã phản hồi thất bại: ",
 		"API key rejected: ":                       "API key bị từ chối: ",
 		"all quota endpoints failed: ":             "Tất cả endpoint hạn mức đều thất bại: ",

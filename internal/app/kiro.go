@@ -99,6 +99,9 @@ type KiroProvider struct {
 	homeOnce  sync.Once
 	homeErr   error
 	lastPrune atomic.Int64 // unix nanos of the last HOME prune
+
+	getenv func(string) string
+	stats  kiroStats
 }
 
 // NewKiroProvider returns nil when the Kiro backend is disabled, so callers
@@ -113,6 +116,7 @@ func NewKiroProvider(cfg KiroConfig) *KiroProvider {
 		workDir: strings.TrimSpace(cfg.WorkDir),
 		home:    strings.TrimSpace(cfg.HomeDir),
 		newCmd:  exec.CommandContext,
+		getenv:  os.Getenv,
 	}
 	if p.home == "" {
 		p.home = filepath.Join(os.TempDir(), "cmdcode2api-kiro-home")
@@ -193,13 +197,16 @@ type kiroResult struct {
 
 // Run executes one prompt turn. onDelta is called on the caller's goroutine,
 // so it may write to an http.ResponseWriter.
-func (p *KiroProvider) Run(ctx context.Context, turn kiroTurn, onDelta func(kiroDelta) error) (kiroResult, error) {
+func (p *KiroProvider) Run(ctx context.Context, turn kiroTurn, onDelta func(kiroDelta) error) (res kiroResult, err error) {
+	defer func() { p.stats.record(res, err, time.Now()) }()
 	select {
 	case p.sem <- struct{}{}:
 		defer func() { <-p.sem }()
 	case <-ctx.Done():
 		return kiroResult{}, ctx.Err()
 	}
+	p.stats.active.Add(1)
+	defer p.stats.active.Add(-1)
 
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
@@ -330,7 +337,6 @@ func (p *KiroProvider) Run(ctx context.Context, turn kiroTurn, onDelta func(kiro
 		return kiroResult{}, kiroGatewayError("kiro-cli did not activate the gateway agent")
 	}
 
-	var res kiroResult
 	handleUpdate := func(raw json.RawMessage) error {
 		delta, credits, ok := parseKiroUpdate(raw)
 		res.credits += credits

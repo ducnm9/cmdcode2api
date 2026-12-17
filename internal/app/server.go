@@ -227,7 +227,7 @@ func runServer(cc *CCClient, cfg *Config, usage *UsageTracker, ring *logRing) er
 
 	// WebUI: the admin API and the embedded single-file interface are mounted under /webui, leaving the root path for the API.
 	adminMux := http.NewServeMux()
-	registerAdminRoutes(adminMux, cc, pool, keys, cfg, usage, ring, quotas)
+	registerAdminRoutes(adminMux, cc, pool, keys, cfg, usage, ring, quotas, kiro)
 	if cfg.WebUIEnabled() {
 		mux.Handle("/admin/", adminAuth(cfg, nil)(adminMux))
 		// Public endpoint where the Command Code page posts the credential back

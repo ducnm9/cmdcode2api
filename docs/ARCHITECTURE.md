@@ -272,6 +272,12 @@ cục bộ. Mỗi flow thành công **append** một account; key trùng là no-
 - Header SSE chỉ gửi khi có delta đầu tiên, nên lỗi trước đó vẫn là HTTP error
   chuẩn OpenAI (cùng tinh thần bất biến "failover trước byte đầu").
 - Giới hạn: chỉ text, không client tools, usage token = 0 (Kiro tính credit).
+- Trạng thái (`kiro_status.go`): `kiroStats` đếm request, lỗi, credit và
+  thời điểm thành công/lỗi gần nhất (chỉ trong bộ nhớ); `Run` ghi qua `defer`,
+  client hủy (`context.Canceled`) không tính là lỗi. `GET /admin/api/kiro`
+  trả `KiroStatus` (state `disabled`/`unavailable`/`no_key`/`error`/`ready`),
+  chỉ báo `api_key_configured` chứ không trả key; `last_error` chỉ là message
+  do gateway tự viết, dịch qua i18n. WebUI hiển thị ở thẻ "Kiro" tab Tổng quan.
 
 ## 13. Chạy sau reverse proxy
 

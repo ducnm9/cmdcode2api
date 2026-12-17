@@ -1269,6 +1269,14 @@
         <div class="panel-head"><h2 data-i18n="ov.title">Runtime & quota summary</h2></div>
         <div id="ov-accounts"></div>
       </div>
+      <div class="panel" id="ov-kiro-panel" hidden>
+        <div class="panel-head">
+          <h2 data-i18n="kiro.title">Kiro backend</h2>
+          <span id="ov-kiro-badge"></span>
+        </div>
+        <div id="ov-kiro"></div>
+        <p class="hint" id="ov-kiro-hint"></p>
+      </div>
     </section>
 
     <!-- Accounts Workbench -->
@@ -1789,6 +1797,30 @@ const I18N = {
     "ov.listen": "Listen address",
     "ov.webui": "WebUI",
     "ov.rateLimited": "Rate-limited accounts",
+    "kiro.title": "Kiro backend",
+    "kiro.stateReady": "Ready",
+    "kiro.stateDisabled": "Disabled",
+    "kiro.stateUnavailable": "kiro-cli not found",
+    "kiro.stateNoKey": "Missing KIRO_API_KEY",
+    "kiro.stateError": "Last request failed",
+    "kiro.cli": "kiro-cli",
+    "kiro.cliMissing": "Not found on PATH ({binary})",
+    "kiro.apiKey": "KIRO_API_KEY",
+    "kiro.apiKeySet": "Configured",
+    "kiro.apiKeyMissing": "Not set",
+    "kiro.models": "Models",
+    "kiro.running": "Running processes",
+    "kiro.runningValue": "{active} / {max}",
+    "kiro.requests": "Requests",
+    "kiro.requestsValue": "{n} ({failed} failed)",
+    "kiro.credits": "Credits used",
+    "kiro.lastSuccess": "Last success",
+    "kiro.lastError": "Last error",
+    "kiro.lastErrorValue": "{error} · {when}",
+    "kiro.home": "kiro-cli HOME",
+    "kiro.hintDisabled": "Enable it with kiro.enabled: true in config.yaml or KIRO_ENABLED=true, and set KIRO_API_KEY.",
+    "kiro.hintCounters": "Counters are kept in memory and reset when the gateway restarts.",
+    "kiro.loadFailed": "Could not load Kiro status: {error}",
 
     "acc.addTitle": "Add account",
     "acc.nameOptional": "Name (optional)",
@@ -2082,6 +2114,30 @@ const I18N = {
     "ov.listen": "Địa chỉ lắng nghe",
     "ov.webui": "WebUI",
     "ov.rateLimited": "Tài khoản bị giới hạn",
+    "kiro.title": "Backend Kiro",
+    "kiro.stateReady": "Sẵn sàng",
+    "kiro.stateDisabled": "Đã tắt",
+    "kiro.stateUnavailable": "Không tìm thấy kiro-cli",
+    "kiro.stateNoKey": "Thiếu KIRO_API_KEY",
+    "kiro.stateError": "Yêu cầu gần nhất lỗi",
+    "kiro.cli": "kiro-cli",
+    "kiro.cliMissing": "Không có trong PATH ({binary})",
+    "kiro.apiKey": "KIRO_API_KEY",
+    "kiro.apiKeySet": "Đã cấu hình",
+    "kiro.apiKeyMissing": "Chưa đặt",
+    "kiro.models": "Mô hình",
+    "kiro.running": "Tiến trình đang chạy",
+    "kiro.runningValue": "{active} / {max}",
+    "kiro.requests": "Số yêu cầu",
+    "kiro.requestsValue": "{n} ({failed} lỗi)",
+    "kiro.credits": "Credit đã dùng",
+    "kiro.lastSuccess": "Thành công gần nhất",
+    "kiro.lastError": "Lỗi gần nhất",
+    "kiro.lastErrorValue": "{error} · {when}",
+    "kiro.home": "HOME của kiro-cli",
+    "kiro.hintDisabled": "Bật bằng kiro.enabled: true trong config.yaml hoặc KIRO_ENABLED=true, và đặt KIRO_API_KEY.",
+    "kiro.hintCounters": "Bộ đếm lưu trong bộ nhớ và về 0 khi gateway khởi động lại.",
+    "kiro.loadFailed": "Không tải được trạng thái Kiro: {error}",
 
     "acc.addTitle": "Thêm tài khoản",
     "acc.nameOptional": "Tên (không bắt buộc)",
@@ -2362,6 +2418,7 @@ const state = {
   logsSeq: 0,
   oauthTimer: null,
   overview: null,
+  kiro: null,
   accounts: null,
   accountsError: "",
   accountsStaleError: "",
@@ -2410,6 +2467,7 @@ const state = {
 function rerenderDynamic() {
   if ($("#view-app").hidden) return;
   if (state.overview) renderOverview(state.overview);
+  if (state.kiro) renderKiro(state.kiro);
   renderAccountsWorkbench();
   if (state.models !== null || state.modelsError) renderModelsWorkbench();
   if (state.keys !== null || state.keysError) renderKeys();
@@ -2736,6 +2794,7 @@ async function tryConnect() {
     $("#login-err").textContent = "";
     state.overview = ov;
     renderOverview(ov);
+    loadKiro();
     showApp();
     toast(t("login.connected", { base }));
   } catch (e) {
@@ -2766,6 +2825,7 @@ async function refreshAll() {
   try {
     const [ov, acc] = await Promise.all([api("/admin/api/overview"), api("/admin/api/accounts")]);
     state.overview = ov;
+    loadKiro();
     state.accountsError = "";
     state.accountsStaleError = "";
     renderOverview(ov);
@@ -2831,6 +2891,76 @@ function renderOverview(ov) {
     <span class="k">${esc(t("quota.kvLowBalance"))}</span><span class="v">${fmtInt(quo.low_balance || 0)}</span>
     <span class="k">${esc(t("quota.kvLastChecked"))}</span><span class="v">${esc(relTime(quo.last_checked_at))}</span>
   </div>`;
+}
+
+/* ---------- kiro ---------- */
+
+// Kiro status is fetched apart from /overview so a failure here never
+// blanks the Command Code summary.
+async function loadKiro() {
+  try {
+    state.kiro = await api("/admin/api/kiro");
+  } catch (e) {
+    if (e.message === "unauthorized") return;
+    state.kiro = { loadError: e.message };
+  }
+  renderKiro(state.kiro);
+}
+
+function kiroStateMeta(st) {
+  switch (st) {
+    case "ready":       return { cls: "ok",   icon: "check", key: "kiro.stateReady" };
+    case "no_key":      return { cls: "warn", icon: "alert", key: "kiro.stateNoKey" };
+    case "unavailable": return { cls: "err",  icon: "alert", key: "kiro.stateUnavailable" };
+    case "error":       return { cls: "err",  icon: "alert", key: "kiro.stateError" };
+    default:            return { cls: "off",  icon: "slash", key: "kiro.stateDisabled" };
+  }
+}
+
+function renderKiro(k) {
+  const panel = $("#ov-kiro-panel");
+  if (!k) { panel.hidden = true; return; }
+  panel.hidden = false;
+  const hint = $("#ov-kiro-hint");
+  if (k.loadError) {
+    $("#ov-kiro-badge").innerHTML = "";
+    $("#ov-kiro").innerHTML = "";
+    hint.textContent = t("kiro.loadFailed", { error: k.loadError });
+    return;
+  }
+  const meta = kiroStateMeta(k.state);
+  $("#ov-kiro-badge").innerHTML = `<span class="badge ${meta.cls}">${statusIconSVG(meta.icon)}${esc(t(meta.key))}</span>`;
+  if (!k.enabled) {
+    $("#ov-kiro").innerHTML = "";
+    hint.textContent = t("kiro.hintDisabled");
+    return;
+  }
+  const cli = k.binary_path
+    ? esc([k.version, k.binary_path].filter(Boolean).join(" · "))
+    : `<span class="badge err">${esc(t("kiro.cliMissing", { binary: k.binary || "kiro-cli" }))}</span>`;
+  const key = k.api_key_configured
+    ? `<span class="badge ok">${esc(t("kiro.apiKeySet"))}</span>`
+    : `<span class="badge warn">${esc(t("kiro.apiKeyMissing"))}</span>`;
+  const models = (k.models || []).map(m => `<code>kiro/${esc(m)}</code>`).join(" ");
+  const success = k.last_success_at
+    ? `<span title="${esc(fmtDate(k.last_success_at))}">${esc(relTime(k.last_success_at))}</span>`
+    : "—";
+  const rows = [
+    [t("kiro.cli"), cli],
+    [t("kiro.apiKey"), key],
+    [t("kiro.models"), models || "—"],
+    [t("kiro.running"), esc(t("kiro.runningValue", { active: fmtInt(k.active), max: fmtInt(k.max_concurrent) }))],
+    [t("kiro.requests"), esc(t("kiro.requestsValue", { n: fmtInt(k.requests), failed: fmtInt(k.failures) }))],
+    [t("kiro.credits"), esc(Number(k.credits || 0).toLocaleString(locale(), { maximumFractionDigits: 4 }))],
+    [t("kiro.lastSuccess"), success],
+  ];
+  if (k.last_error) {
+    rows.push([t("kiro.lastError"), `<span title="${esc(fmtDate(k.last_error_at))}">${esc(t("kiro.lastErrorValue", { error: k.last_error, when: relTime(k.last_error_at) }))}</span>`]);
+  }
+  rows.push([t("kiro.home"), `<code>${esc(k.home_dir || "")}</code>`]);
+  $("#ov-kiro").innerHTML = `<div class="kv">${rows.map(([label, value]) =>
+    `<span class="k">${esc(label)}</span><span class="v">${value}</span>`).join("")}</div>`;
+  hint.textContent = t("kiro.hintCounters");
 }
 
 /* ---------- accounts workbench ---------- */
@@ -4695,6 +4825,7 @@ if (state.token) {
   api("/admin/api/overview").then(ov => {
     state.overview = ov;
     renderOverview(ov);
+    loadKiro();
     showApp();
   }).catch(e => {
     if (e.message !== "unauthorized") {
