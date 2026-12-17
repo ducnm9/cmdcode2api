@@ -23,17 +23,18 @@ import (
 //
 // Kiro has no public HTTP inference API, so the gateway drives the official
 // kiro-cli as a child process over the Agent Client Protocol (ACP):
-// line-delimited JSON-RPC 2.0 on stdin/stdout. Every chat request spawns one
+// line-delimited JSON-RPC 2.0 on stdin/stdout. Every chat request uses one
 // short-lived `kiro-cli acp` (v3 engine) process with an empty scratch cwd,
 // runs one prompt turn and kills the process. That keeps the gateway
-// stateless (the OpenAI client resends history each call) at the cost of a
-// few seconds of startup.
+// stateless (the OpenAI client resends history each call). The few seconds
+// of startup are hidden by a warm pool (kiro_pool.go) that starts sessions
+// ahead of requests; with prewarm 0 each request starts its own.
 //
 // ACP is an agent protocol, not an LLM protocol, and the v3 default agent
 // auto-runs shell commands it deems read-only (whoami, ls) without asking.
-// Each request therefore writes its own custom agent (unique name, no tools,
-// MCP servers or resources, carrying the requested model and the client's
-// system prompt) and switches the session to it before the prompt; if that
+// Each session therefore switches to a custom agent with no tools, MCP
+// servers or resources before the prompt: the shared pool agent, or without
+// the pool a per-request agent carrying the model and system prompt. If that
 // switch is not confirmed the request fails closed. Permission requests are
 // still rejected as a second layer.
 //
@@ -80,8 +81,12 @@ type KiroConfig struct {
 	// means the OS temp dir.
 	WorkDir string `yaml:"work_dir,omitempty"`
 	// HomeDir is the private HOME kiro-cli runs with (~420 MB once its
-	// runtime is unpacked); empty means <OS temp dir>/cmdcode2api-kiro-home.
+	// runtime is unpacked); empty means $KIRO_HOME_DIR, then
+	// <OS temp dir>/cmdcode2api-kiro-home.
 	HomeDir string `yaml:"home_dir,omitempty"`
+	// Prewarm is how many kiro-cli sessions are kept started ahead of
+	// requests; nil means kiroDefaultPrewarm and 0 turns the pool off.
+	Prewarm *int `yaml:"prewarm,omitempty"`
 }
 
 type kiroCommandFactory func(ctx context.Context, name string, args ...string) *exec.Cmd
@@ -99,6 +104,8 @@ type KiroProvider struct {
 	homeOnce  sync.Once
 	homeErr   error
 	lastPrune atomic.Int64 // unix nanos of the last HOME prune
+
+	pool *kiroPool // nil when prewarm is 0
 
 	getenv func(string) string
 	stats  kiroStats
@@ -140,6 +147,13 @@ func NewKiroProvider(cfg KiroConfig) *KiroProvider {
 		n = kiroDefaultConcurrent
 	}
 	p.sem = make(chan struct{}, n)
+	prewarm := kiroDefaultPrewarm
+	if cfg.Prewarm != nil {
+		prewarm = *cfg.Prewarm
+	}
+	if prewarm > 0 {
+		p.pool = newKiroPool(p, prewarm)
+	}
 	return p
 }
 
@@ -194,18 +208,40 @@ type kiroResult struct {
 	stopReason string
 	credits    float64 // Kiro bills credits, not tokens
 	toolCalls  int     // emulated tool calls returned to the client
+	timing     kiroTiming
+}
+
+// kiroTiming breaks one turn's latency down for the request log.
+type kiroTiming struct {
+	warm    bool          // the turn used a pre-started session
+	queue   time.Duration // waiting for a max_concurrent slot
+	start   time.Duration // process launch through initialize
+	session time.Duration // session/new and the agent switch
+	ttft    time.Duration // prompt sent to first streamed delta
+	total   time.Duration
+}
+
+func (t kiroTiming) String() string {
+	ms := func(d time.Duration) int64 { return d.Milliseconds() }
+	return fmt.Sprintf("warm=%t queue=%dms start=%dms session=%dms ttft=%dms total=%dms",
+		t.warm, ms(t.queue), ms(t.start), ms(t.session), ms(t.ttft), ms(t.total))
 }
 
 // Run executes one prompt turn. onDelta is called on the caller's goroutine,
 // so it may write to an http.ResponseWriter.
 func (p *KiroProvider) Run(ctx context.Context, turn kiroTurn, onDelta func(kiroDelta) error) (res kiroResult, err error) {
-	defer func() { p.stats.record(res, err, time.Now()) }()
+	began := time.Now()
+	defer func() {
+		res.timing.total = time.Since(began)
+		p.stats.record(res, err, time.Now())
+	}()
 	select {
 	case p.sem <- struct{}{}:
 		defer func() { <-p.sem }()
 	case <-ctx.Done():
 		return kiroResult{}, ctx.Err()
 	}
+	res.timing.queue = time.Since(began)
 	p.stats.active.Add(1)
 	defer p.stats.active.Add(-1)
 
@@ -213,157 +249,275 @@ func (p *KiroProvider) Run(ctx context.Context, turn kiroTurn, onDelta func(kiro
 	defer cancel()
 
 	if err := p.ensureHome(); err != nil {
-		return kiroResult{}, err
+		return res, err
 	}
 	defer p.maybePrune(time.Now())
 
-	// One scratch dir per request holds an empty cwd and TMPDIR, so Kiro
-	// reads nothing the gateway owns and what it writes there is removed.
-	dir, err := os.MkdirTemp(p.workDir, "kiro-")
-	if err != nil {
-		return kiroResult{}, fmt.Errorf("create kiro work dir: %w", err)
-	}
-	defer os.RemoveAll(dir)
-	work, tmp := filepath.Join(dir, "work"), filepath.Join(dir, "tmp")
-	for _, d := range []string{work, tmp} {
-		if err := os.Mkdir(d, 0o700); err != nil {
-			return kiroResult{}, fmt.Errorf("create kiro work dir: %w", err)
-		}
-	}
-	suffix, err := randomHex(8)
-	if err != nil {
-		return kiroResult{}, err
-	}
-	agentName := kiroAgentPrefix + suffix
-	agentFile, err := writeKiroAgent(p.home, agentName, turn)
-	if err != nil {
-		return kiroResult{}, err
-	}
-	// kiro-cli leaves <agent>.json.bak* copies when it loads an agent file;
-	// they go with the agent so the shared HOME does not collect them.
-	defer func() {
-		_ = os.Remove(agentFile)
-		backups, _ := filepath.Glob(agentFile + ".bak*")
-		for _, b := range backups {
-			_ = os.Remove(b)
-		}
-	}()
-
-	// --model and --trust-tools are v2-only over ACP; on v3 the model and the
-	// (empty) tool set come from the agent file instead.
-	cmd := p.newCmd(ctx, p.binary, "acp", "--agent-engine", "v3", "--auth-method", "cli")
-	cmd.Dir = work
-	cmd.Env = kiroEnv(cmd.Env, p.home, tmp)
-	cmd.WaitDelay = 2 * time.Second
-	stderr := &tailBuffer{limit: stderrTailBytes}
-	cmd.Stderr = stderr
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return kiroResult{}, fmt.Errorf("kiro stdin: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return kiroResult{}, fmt.Errorf("kiro stdout: %w", err)
-	}
-	if err := cmd.Start(); err != nil {
-		log.Printf("%s start %s failed: %v", colorize("[KIRO]", ansiRed), p.binary, err)
-		return kiroResult{}, &upstreamAPIError{
-			Status:  http.StatusServiceUnavailable,
-			Type:    "server_error",
-			Code:    "kiro_unavailable",
-			Message: "kiro-cli could not be started on the gateway",
-		}
-	}
-	conn := newACPConn(stdin)
-	go conn.readLoop(bufio.NewReaderSize(stdout, 64*1024))
-	defer func() {
-		conn.close()
-		stdin.Close()
-		cancel()
-		_ = cmd.Wait()
-	}()
-
-	exitErr := func(err error) error {
-		if errors.Is(err, errACPClosed) {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			log.Printf("%s kiro-cli exited early: %s", colorize("[KIRO]", ansiRed), sanitizeLogField(stderr.String()))
-			return &upstreamAPIError{
-				Status:  http.StatusBadGateway,
-				Type:    "server_error",
-				Code:    "kiro_exited",
-				Message: "kiro-cli exited before finishing the turn",
+	var sess *kiroSession
+	prompt := turn.prompt
+	if p.pool != nil {
+		// Pooled sessions run the shared pool agent, whose prompt was fixed
+		// when the process started, so the client's system prompt travels in
+		// the message and the model is switched per session.
+		p.pool.start()
+		sess = p.pool.take()
+		if sess == nil {
+			sess, err = p.startSession(ctx, ctx, kiroPoolAgent)
+			if err != nil {
+				return res, err
 			}
 		}
-		return err
+		defer sess.close()
+		if err := sess.setModel(ctx, turn.model); err != nil {
+			return res, err
+		}
+		prompt = kiroPoolPrompt(turn.system, turn.prompt)
+	} else {
+		suffix, err := randomHex(8)
+		if err != nil {
+			return res, err
+		}
+		agentName := kiroAgentPrefix + suffix
+		agentFile, err := writeKiroAgent(p.home, agentName, turn)
+		if err != nil {
+			return res, err
+		}
+		// kiro-cli leaves <agent>.json.bak* copies when it loads an agent
+		// file; they go with the agent so the shared HOME does not collect
+		// them.
+		defer removeKiroAgent(agentFile)
+		sess, err = p.startSession(ctx, ctx, agentName)
+		if err != nil {
+			return res, err
+		}
+		defer sess.close()
+	}
+	// A warm session's startup happened before the request, so it costs the
+	// client nothing and is reported as zero.
+	res.timing.warm = sess.warm
+	if !sess.warm {
+		res.timing.start, res.timing.session = sess.startDur, sess.sessionDur
 	}
 
-	if _, err := conn.call(ctx, "initialize", map[string]any{
-		"protocolVersion": 1,
-		"clientCapabilities": map[string]any{
-			"fs":       map[string]bool{"readTextFile": false, "writeTextFile": false},
-			"terminal": false,
-		},
-	}, nil); err != nil {
-		return kiroResult{}, exitErr(kiroRPCError(err))
-	}
-
-	raw, err := conn.call(ctx, "session/new", map[string]any{
-		"cwd":        work,
-		"mcpServers": []any{},
-	}, nil)
-	if err != nil {
-		return kiroResult{}, exitErr(kiroRPCError(err))
-	}
-	var session struct {
-		SessionID string `json:"sessionId"`
-	}
-	if err := json.Unmarshal(raw, &session); err != nil || session.SessionID == "" {
-		return kiroResult{}, kiroGatewayError("kiro-cli returned no session id")
-	}
-
-	// The session starts on Kiro's default agent, which has tools. Nothing is
-	// prompted until the tool-less agent is confirmed active.
-	raw, err = conn.call(ctx, "session/set_config_option", map[string]any{
-		"sessionId": session.SessionID,
-		"configId":  "mode",
-		"value":     agentName,
-	}, nil)
-	if err != nil {
-		return kiroResult{}, exitErr(kiroRPCError(err))
-	}
-	if !kiroModeActive(raw, agentName) {
-		log.Printf("%s tool-less agent was not activated; refusing to prompt", colorize("[KIRO]", ansiRed))
-		return kiroResult{}, kiroGatewayError("kiro-cli did not activate the gateway agent")
-	}
-
+	sent := time.Now()
 	handleUpdate := func(raw json.RawMessage) error {
 		delta, credits, ok := parseKiroUpdate(raw)
 		res.credits += credits
 		if !ok {
 			return nil
 		}
+		if res.timing.ttft == 0 {
+			res.timing.ttft = time.Since(sent)
+		}
 		return onDelta(delta)
 	}
-	raw, err = conn.call(ctx, "session/prompt", map[string]any{
-		"sessionId": session.SessionID,
-		"prompt":    []map[string]string{{"type": "text", "text": turn.prompt}},
+	raw, err := sess.conn.call(ctx, "session/prompt", map[string]any{
+		"sessionId": sess.id,
+		"prompt":    []map[string]string{{"type": "text", "text": prompt}},
 	}, handleUpdate)
 	if err != nil {
 		// Let the agent stop the model call cleanly before the process is
 		// killed; the notification is best-effort.
-		_ = conn.notify("session/cancel", map[string]string{"sessionId": session.SessionID})
-		return kiroResult{}, exitErr(kiroRPCError(err))
+		_ = sess.conn.notify("session/cancel", map[string]string{"sessionId": sess.id})
+		return res, sess.exitErr(ctx, kiroRPCError(err))
 	}
 	var result struct {
 		StopReason string `json:"stopReason"`
 	}
 	if err := json.Unmarshal(raw, &result); err != nil {
-		return kiroResult{}, fmt.Errorf("decode kiro prompt result: %w", err)
+		return res, fmt.Errorf("decode kiro prompt result: %w", err)
 	}
 	res.stopReason = result.StopReason
 	return res, nil
+}
+
+func removeKiroAgent(agentFile string) {
+	_ = os.Remove(agentFile)
+	backups, _ := filepath.Glob(agentFile + ".bak*")
+	for _, b := range backups {
+		_ = os.Remove(b)
+	}
+}
+
+// kiroSession is one kiro-cli process with an ACP session switched to a
+// tool-less agent, ready for a single prompt turn.
+type kiroSession struct {
+	cmd    *exec.Cmd
+	conn   *acpConn
+	stdin  io.Closer
+	stderr *tailBuffer
+	cancel context.CancelFunc
+	dir    string
+	id     string
+
+	warm       bool // started ahead of the request by the pool
+	born       time.Time
+	startDur   time.Duration
+	sessionDur time.Duration
+	closeOnce  sync.Once
+}
+
+// close kills the process and removes its scratch directory.
+func (s *kiroSession) close() {
+	s.closeOnce.Do(func() {
+		s.conn.close()
+		s.stdin.Close()
+		s.cancel()
+		_ = s.cmd.Wait()
+		_ = os.RemoveAll(s.dir)
+	})
+}
+
+// alive reports whether the process is still serving ACP.
+func (s *kiroSession) alive() bool {
+	select {
+	case <-s.conn.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (s *kiroSession) exitErr(ctx context.Context, err error) error {
+	if errors.Is(err, errACPClosed) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Printf("%s kiro-cli exited early: %s", colorize("[KIRO]", ansiRed), sanitizeLogField(s.stderr.String()))
+		return &upstreamAPIError{
+			Status:  http.StatusBadGateway,
+			Type:    "server_error",
+			Code:    "kiro_exited",
+			Message: "kiro-cli exited before finishing the turn",
+		}
+	}
+	return err
+}
+
+// setModel switches the session's model. Kiro exposes it as a session config
+// option, so one pooled process serves every model; "auto" is the default a
+// fresh session already has.
+func (s *kiroSession) setModel(ctx context.Context, model string) error {
+	if model == "" || model == "auto" {
+		return nil
+	}
+	raw, err := s.conn.call(ctx, "session/set_config_option", map[string]any{
+		"sessionId": s.id,
+		"configId":  "model",
+		"value":     model,
+	}, nil)
+	if err != nil {
+		return s.exitErr(ctx, kiroRPCError(err))
+	}
+	if !kiroConfigValue(raw, "model", model) {
+		log.Printf("%s kiro-cli did not switch to model %s", colorize("[KIRO]", ansiRed), sanitizeLogField(model))
+		return kiroGatewayError("kiro-cli did not switch to the requested model")
+	}
+	return nil
+}
+
+// startSession launches kiro-cli and prepares a session on agentName. procCtx
+// bounds the process lifetime and rpcCtx the setup calls; they differ for
+// pooled sessions, which outlive the warm-up but not the gateway.
+func (p *KiroProvider) startSession(rpcCtx, procCtx context.Context, agentName string) (_ *kiroSession, err error) {
+	began := time.Now()
+	// One scratch dir per process holds an empty cwd and TMPDIR, so Kiro
+	// reads nothing the gateway owns and what it writes there is removed.
+	dir, err := os.MkdirTemp(p.workDir, "kiro-")
+	if err != nil {
+		return nil, fmt.Errorf("create kiro work dir: %w", err)
+	}
+	work, tmp := filepath.Join(dir, "work"), filepath.Join(dir, "tmp")
+	for _, d := range []string{work, tmp} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			os.RemoveAll(dir)
+			return nil, fmt.Errorf("create kiro work dir: %w", err)
+		}
+	}
+
+	procCtx, cancel := context.WithCancel(procCtx)
+	// --model and --trust-tools are v2-only over ACP; on v3 the model and the
+	// (empty) tool set come from the agent file and session config instead.
+	cmd := p.newCmd(procCtx, p.binary, "acp", "--agent-engine", "v3", "--auth-method", "cli")
+	cmd.Dir = work
+	cmd.Env = kiroEnv(cmd.Env, p.home, tmp)
+	cmd.WaitDelay = 2 * time.Second
+	stderr := &tailBuffer{limit: stderrTailBytes}
+	cmd.Stderr = stderr
+	fail := func(e error) (*kiroSession, error) {
+		cancel()
+		os.RemoveAll(dir)
+		return nil, e
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return fail(fmt.Errorf("kiro stdin: %w", err))
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fail(fmt.Errorf("kiro stdout: %w", err))
+	}
+	if err := cmd.Start(); err != nil {
+		log.Printf("%s start %s failed: %v", colorize("[KIRO]", ansiRed), p.binary, err)
+		return fail(&upstreamAPIError{
+			Status:  http.StatusServiceUnavailable,
+			Type:    "server_error",
+			Code:    "kiro_unavailable",
+			Message: "kiro-cli could not be started on the gateway",
+		})
+	}
+	conn := newACPConn(stdin)
+	go conn.readLoop(bufio.NewReaderSize(stdout, 64*1024))
+	s := &kiroSession{cmd: cmd, conn: conn, stdin: stdin, stderr: stderr, cancel: cancel, dir: dir}
+	defer func() {
+		if err != nil {
+			s.close()
+		}
+	}()
+
+	if _, err := conn.call(rpcCtx, "initialize", map[string]any{
+		"protocolVersion": 1,
+		"clientCapabilities": map[string]any{
+			"fs":       map[string]bool{"readTextFile": false, "writeTextFile": false},
+			"terminal": false,
+		},
+	}, nil); err != nil {
+		return nil, s.exitErr(rpcCtx, kiroRPCError(err))
+	}
+	s.startDur = time.Since(began)
+
+	raw, err := conn.call(rpcCtx, "session/new", map[string]any{
+		"cwd":        work,
+		"mcpServers": []any{},
+	}, nil)
+	if err != nil {
+		return nil, s.exitErr(rpcCtx, kiroRPCError(err))
+	}
+	var session struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(raw, &session); err != nil || session.SessionID == "" {
+		return nil, kiroGatewayError("kiro-cli returned no session id")
+	}
+	s.id = session.SessionID
+
+	// The session starts on Kiro's default agent, which has tools. Nothing is
+	// prompted until the tool-less agent is confirmed active.
+	raw, err = conn.call(rpcCtx, "session/set_config_option", map[string]any{
+		"sessionId": s.id,
+		"configId":  "mode",
+		"value":     agentName,
+	}, nil)
+	if err != nil {
+		return nil, s.exitErr(rpcCtx, kiroRPCError(err))
+	}
+	if !kiroModeActive(raw, agentName) {
+		log.Printf("%s tool-less agent was not activated; refusing to prompt", colorize("[KIRO]", ansiRed))
+		return nil, kiroGatewayError("kiro-cli did not activate the gateway agent")
+	}
+	s.sessionDur = time.Since(began) - s.startDur
+	s.born = time.Now()
+	return s, nil
 }
 
 func kiroGatewayError(msg string) error {
@@ -388,6 +542,12 @@ func (p *KiroProvider) ensureHome() error {
 		}
 		if err := os.WriteFile(filepath.Join(settings, "cli.json"), []byte(`{"app.disableAutoupdates": true}`), 0o600); err != nil {
 			p.homeErr = fmt.Errorf("write kiro settings: %w", err)
+			return
+		}
+		if p.pool != nil {
+			if _, err := writeKiroAgent(p.home, kiroPoolAgent, kiroTurn{system: kiroPoolSystemPrompt}); err != nil {
+				p.homeErr = err
+			}
 		}
 	})
 	return p.homeErr
@@ -477,6 +637,12 @@ func kiroEnv(base []string, home, tmp string) []string {
 // kiroModeActive reports whether a set_config_option result shows the mode
 // option set to want.
 func kiroModeActive(raw json.RawMessage, want string) bool {
+	return kiroConfigValue(raw, "mode", want)
+}
+
+// kiroConfigValue reports whether a set_config_option result shows option id
+// set to want.
+func kiroConfigValue(raw json.RawMessage, id, want string) bool {
 	var res struct {
 		ConfigOptions []struct {
 			ID           string `json:"id"`
@@ -487,7 +653,7 @@ func kiroModeActive(raw json.RawMessage, want string) bool {
 		return false
 	}
 	for _, o := range res.ConfigOptions {
-		if o.ID == "mode" {
+		if o.ID == id {
 			return o.CurrentValue == want
 		}
 	}
@@ -885,6 +1051,11 @@ func kiroConfigWithEnv(cfg KiroConfig, getenv func(string) string) KiroConfig {
 	case "1", "true", "yes", "on":
 		cfg.Enabled = true
 	}
+	// The Docker image points this at the /data volume so the unpacked
+	// runtime survives container replacement; config.yaml still wins.
+	if strings.TrimSpace(cfg.HomeDir) == "" {
+		cfg.HomeDir = strings.TrimSpace(getenv("KIRO_HOME_DIR"))
+	}
 	return cfg
 }
 
@@ -896,5 +1067,9 @@ func logKiroStartup(p *KiroProvider) {
 		log.Printf("%s enabled but %s was not found; kiro/* requests will fail with 503", colorize("[WARN]", ansiYellow), p.binary)
 		return
 	}
-	log.Printf("%s enabled: binary=%s models=%s", colorize("[KIRO]", ansiBlue), p.binary, strings.Join(p.models, ","))
+	prewarm := 0
+	if p.pool != nil {
+		prewarm = p.pool.size
+	}
+	log.Printf("%s enabled: binary=%s models=%s prewarm=%d home=%s", colorize("[KIRO]", ansiBlue), p.binary, strings.Join(p.models, ","), prewarm, p.home)
 }

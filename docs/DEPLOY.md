@@ -61,6 +61,13 @@ Tạo tại **Settings → Secrets and variables → Actions → New repository 
 `KIRO_ENABLED=true`. `.env` bị ghi lại mỗi lần deploy, nên **đừng sửa tay** file
 này trên VPS: đổi hoặc xóa secret rồi deploy lại. Không có secret thì Kiro tắt.
 
+Image đặt `KIRO_HOME_DIR=/data/kiro-home`, nên runtime ~420 MB của kiro-cli nằm
+trong `./data/kiro-home` trên VPS và được giữ qua các lần deploy (chỉ lần đầu
+phải giải nén). Gateway cũng giữ sẵn 1 process kiro-cli (khoảng 350–400 MB RAM)
+để request Kiro khỏi tốn ~3,5s khởi động. Đặt `kiro.prewarm: 0` trong
+`config.yaml` để tắt nếu VPS thiếu RAM. Thời gian từng bước xem trong log:
+`docker compose logs cmdcode2api | grep KIRO`.
+
 Vì GHCR package để **private**, VPS phải `docker login ghcr.io` trước khi pull —
 đó là lý do cần `GHCR_USERNAME` + `GHCR_TOKEN`. Token chỉ cần quyền đọc package.
 

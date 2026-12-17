@@ -247,14 +247,28 @@ cục bộ. Mỗi flow thành công **append** một account; key trùng là no-
   `kiroDispatch` khi đó trả thẳng handler Command Code (đường CC không đổi).
 - `kiroDispatch` đọc body, model có tiền tố `kiro/` thì đi `handleKiroChat`,
   ngược lại khôi phục body và chuyển cho `handleChatCompletions`.
-- Provider có một `HOME` riêng dùng chung (`home_dir`, mặc định
-  `<tmp>/cmdcode2api-kiro-home`). Lần chạy đầu kiro-cli giải nén runtime
+- Provider có một `HOME` riêng dùng chung (`home_dir`, rồi `$KIRO_HOME_DIR`,
+  mặc định `<tmp>/cmdcode2api-kiro-home`; image Docker đặt
+  `/data/kiro-home` để runtime nằm trên volume, deploy lại không giải nén lại). Lần chạy đầu kiro-cli giải nén runtime
   ~420 MB và mất ~6s vào đó, nên không tạo HOME mới mỗi request.
   `ensureHome` ghi `.kiro/settings/cli.json` tắt auto-update (nếu không, mỗi
   lần spawn kiro-cli tải ~150 MB update rồi bỏ dở); `maybePrune` xóa
   session/log/agent `gw-*` cũ hơn 1 giờ, tối đa 10 phút một lần.
-- Mỗi request: scratch dir (`work/` làm cwd rỗng, `tmp/` làm `TMPDIR`) và một
-  agent `home/.kiro/agents/gw-<hex>.json` không tool, không MCP, mang model
+- Warm pool (`kiro_pool.go`, `prewarm`, mặc định 1): giữ sẵn session đã qua
+  `initialize` → `session/new` → chuyển mode, khởi động ngay lúc gateway lên
+  (`KiroProvider.Start`) và tắt khi shutdown (`Close`). `take` lấy một session,
+  rồi `fill` khởi động session thay thế; mỗi session chỉ phục vụ một request rồi
+  bị kill. `sweep` (mỗi phút) thay các session chết hoặc idle quá 10 phút.
+  Warm-up lỗi thì back-off 30s, còn request vẫn khởi động lạnh và trả lỗi thật.
+  Không có `KIRO_API_KEY` hoặc binary thì không warm. Đo thực tế: kiro-cli chỉ
+  đọc file agent lúc khởi động (ghi agent sau khi spawn hoặc ghi đè đều không
+  có tác dụng). Vì vậy session trong pool dùng chung agent cố định
+  `cmdcode2api-pool` (không có tiền tố `gw-` để `maybePrune` không xóa). System
+  prompt của client đi trong message (`kiroPoolPrompt`, khối
+  `<system_instructions>`), còn model đổi bằng `set_config_option` `model` và
+  phải được xác nhận, nếu không thì fail closed.
+- `prewarm: 0` (đường cũ): scratch dir (`work/` làm cwd rỗng, `tmp/` làm
+  `TMPDIR`) và một agent `home/.kiro/agents/gw-<hex>.json` không tool, không MCP, mang model
   (bỏ trống với `auto`) và system prompt của client; xóa khi xong. Tên riêng
   để request song song không ghi đè nhau.
 - Spawn `kiro-cli acp --agent-engine v3 --auth-method cli` với `HOME` đó (bỏ
@@ -272,6 +286,8 @@ cục bộ. Mỗi flow thành công **append** một account; key trùng là no-
 - Header SSE chỉ gửi khi có delta đầu tiên, nên lỗi trước đó vẫn là HTTP error
   chuẩn OpenAI (cùng tinh thần bất biến "failover trước byte đầu").
 - Giới hạn: chỉ text, usage token = 0 (Kiro tính credit).
+- Log mỗi lượt có `kiroTiming`: `warm`, `queue` (chờ slot `max_concurrent`),
+  `start`/`session` (khởi động; bằng 0 nếu dùng session có sẵn), `ttft`, `total`.
 - Client tools được giả lập (`kiro_tools.go`): `kiroResolveTools` áp
   `tool_choice` giống đường Command Code (`applyToolChoice`), rồi danh sách tool
   và format gọi được nối vào prompt của agent. `kiroToolFilter` giữ lại phần
