@@ -55,7 +55,7 @@ cp docker-compose.example.yml docker-compose.yml
 docker compose up -d
 ```
 
-With an empty data directory the first start generates `config.yaml`, prints the client key and admin password once (`docker compose logs`), and then serves. To build the image locally, use `docker build -t cmdcode2api .` — networks that cannot reach proxy.golang.org can pass `--build-arg GOPROXY=https://goproxy.cn,direct`.
+With an empty data directory the first start generates `config.yaml`, prints the client key and admin password once (`docker compose logs`), and then serves. To build the image locally, use `docker build -t cmdcode2api .` (add `--build-arg INSTALL_KIRO_CLI=false` to leave out `kiro-cli`, see [Kiro backend](#kiro-backend-experimental)) — networks that cannot reach proxy.golang.org can pass `--build-arg GOPROXY=https://goproxy.cn,direct`.
 
 ### Automated deploy to a VPS
 
@@ -176,6 +176,36 @@ Every chat request is sent with the next enabled account in round-robin order. W
 - Failover happens before any bytes are sent to the client; once a stream has started it is never replayed on another account.
 - Per-account request/token counters persist in `usage.json`; error state, last error, and cooldown windows are runtime-only and visible in the WebUI.
 
+## Kiro backend (experimental)
+
+The gateway can also serve [Kiro](https://kiro.dev/) models by driving the official `kiro-cli` over the Agent Client Protocol (`kiro-cli acp`, JSON-RPC over stdio). Models are exposed as `kiro/<id>` next to the Command Code catalog. Enable it in `config.yaml`:
+
+```yaml
+kiro:
+  enabled: true
+  models: [auto, claude-sonnet-4.6]   # kiro-cli chat --list-models; default [auto]
+  # binary: kiro-cli                  # path to kiro-cli, default from PATH
+  # max_concurrent: 4                 # simultaneous kiro-cli processes
+  # timeout_seconds: 300              # per request
+  # work_dir: /tmp                    # parent of per-request scratch dirs
+```
+
+`KIRO_ENABLED=true` in the environment also enables it without touching `config.yaml` (the environment can enable but never disable). Authenticate `kiro-cli` with the `KIRO_API_KEY` environment variable (recommended for containers) or with `kiro-cli login` for the user that runs the gateway. The Docker image ships `kiro-cli` (pinned by the `KIRO_CLI_VERSION` build arg; `--build-arg INSTALL_KIRO_CLI=false` leaves it out), so a container only needs the key:
+
+```bash
+docker run -d -p 11434:11434 -v cmdcode2api-data:/data -e KIRO_API_KEY cmdcode2api
+```
+
+How it works and what it does not do:
+
+- Each request starts one `kiro-cli acp --agent-engine v2 --model <id> --trust-tools=` process in an empty scratch directory, runs one prompt turn, and kills the process. The OpenAI `messages` are replayed into a single text prompt, since an ACP session starts with no history. Expect a few seconds of startup on top of model latency.
+- Plain-text chat only. `tools`, image content, and `n > 1` are rejected with `400`: Kiro is an agent that runs its own tools and cannot hand tool calls back to the client.
+- No Kiro tool is trusted and every permission request is rejected, so the agent cannot read files outside its scratch directory or run commands on the gateway host.
+- Kiro reports credits rather than tokens, so `usage` is always zero; only the request count is recorded. Kiro requests are not part of the Command Code account rotation, quota, or WebUI.
+- `kiro-cli` 3.x needs glibc 2.26 or newer, which is why the runtime image is Debian-based.
+
+Errors use the OpenAI shape: `503 kiro_unavailable` (binary missing), `503 kiro_auth_required` (not logged in), `502 kiro_exited` / `kiro_error` (agent failure).
+
 ## Client keys
 
 `api_keys` holds the bearer keys clients use to call this gateway; different clients can each use their own key:
@@ -287,7 +317,7 @@ Usage is persisted to `usage.json`, which is ignored by git. Cached quota snapsh
 
 ### `GET /v1/models`
 
-Returns the non-hidden upstream model catalog after applying `exclude_models`/`expose_models` filtering and the plan/credit intersection across all enabled accounts (failing open if no enabled account has quota/plan info yet). The catalog refreshes in the background every 15 minutes using conditional ETag (`If-None-Match` / `304`) requests. Each entry carries `context_window` and capability metadata when reported by upstream.
+Returns the non-hidden upstream model catalog after applying `exclude_models`/`expose_models` filtering and the plan/credit intersection across all enabled accounts (failing open if no enabled account has quota/plan info yet). The catalog refreshes in the background every 15 minutes using conditional ETag (`If-None-Match` / `304`) requests. Each entry carries `context_window` and capability metadata when reported by upstream. When the Kiro backend is enabled, the configured `kiro/<id>` models are appended unfiltered.
 
 ### `POST /v1/web-search`
 

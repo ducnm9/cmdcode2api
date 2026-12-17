@@ -87,7 +87,7 @@ khởi động lại. Nút "Refresh models" trên WebUI gọi
 | GET | `/health` | không | inline `{"status":"ok"}` |
 | GET | `/usage` | không | `usage.Snapshot()` |
 | GET | `/v1/models` | Bearer client key | `handleModels` |
-| POST | `/v1/chat/completions` | Bearer client key | `handleChatCompletions` |
+| POST | `/v1/chat/completions` | Bearer client key | `kiroDispatch` → `handleKiroChat` (model `kiro/*`) hoặc `handleChatCompletions` |
 | * | `/webui`, `/webui/` | không (public) | `web.Handler()` (nếu bật WebUI) |
 | * | `/admin/*` | admin_password | `adminMux` qua `adminAuth` |
 | POST | `/admin/api/oauth/callback` | state token | `handleWebOAuthCallback` (ngoài adminAuth) |
@@ -229,7 +229,8 @@ cục bộ. Mỗi flow thành công **append** một account; key trùng là no-
 
 ## 12. Triển khai
 
-- **Dockerfile**: build tĩnh (`CGO_ENABLED=0`), image `alpha:3`. `config.yaml` và
+- **Dockerfile**: build tĩnh (`CGO_ENABLED=0`), image `debian:bookworm-slim` (cần
+  glibc cho `kiro-cli`; tắt bằng `--build-arg INSTALL_KIRO_CLI=false`). `config.yaml` và
   `usage.json` ở volume `/data`. `EXPOSE 11434`, `CMD ["--host","0.0.0.0"]`. Build
   đổi proxy qua `--build-arg GOPROXY=...`.
 - **docker-compose.example.yml**: copy thành `docker-compose.yml`, map
@@ -239,6 +240,23 @@ cục bộ. Mỗi flow thành công **append** một account; key trùng là no-
   `develop` (`:develop`) và tag `v*`.
 - OAuth trong container cần host network vì listener bind `127.0.0.1` trong
   namespace container — xem README.
+
+## 12b. Backend Kiro thử nghiệm (`kiro.go`, `kiro_handler.go`)
+
+- Bật bằng `kiro.enabled` trong config; `NewKiroProvider` trả `nil` khi tắt, và
+  `kiroDispatch` khi đó trả thẳng handler Command Code (đường CC không đổi).
+- `kiroDispatch` đọc body, model có tiền tố `kiro/` thì đi `handleKiroChat`,
+  ngược lại khôi phục body và chuyển cho `handleChatCompletions`.
+- Mỗi request spawn `kiro-cli acp --agent-engine v2 --model <id> --trust-tools=`
+  trong thư mục scratch rỗng, chạy `initialize` → `session/new` →
+  `session/prompt`, rồi kill process. Dùng v2 vì v3 bỏ qua `--model` và
+  `--trust-tools` qua ACP.
+- `acpConn`: goroutine đọc stdout chuyển response về call đang chờ, còn
+  `session/update` đi qua channel để chỉ goroutine handler ghi `ResponseWriter`.
+  `session/request_permission` luôn bị từ chối; method khác trả `-32601`.
+- Header SSE chỉ gửi khi có delta đầu tiên, nên lỗi trước đó vẫn là HTTP error
+  chuẩn OpenAI (cùng tinh thần bất biến "failover trước byte đầu").
+- Giới hạn: chỉ text, không client tools, usage = 0 (Kiro tính credit).
 
 ## 13. Chạy sau reverse proxy
 
