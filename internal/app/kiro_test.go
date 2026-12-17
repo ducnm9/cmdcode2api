@@ -18,19 +18,32 @@ import (
 
 // TestKiroHelperProcess is not a real test: it is a fake `kiro-cli acp`
 // launched by the provider under test. It speaks just enough ACP to exercise
-// the gateway, including a permission request the gateway must reject.
+// the gateway: it reads the agent file from its private HOME, honors the
+// mode switch, sends a permission request the gateway must reject, and
+// bills credits like Kiro v3.
 func TestKiroHelperProcess(t *testing.T) {
 	if os.Getenv("GO_KIRO_HELPER") != "1" {
 		return
 	}
 	defer os.Exit(0)
 	mode := os.Getenv("GO_KIRO_MODE")
-	var model string
+	engine := ""
 	for i, a := range os.Args {
-		if a == "--model" && i+1 < len(os.Args) {
-			model = os.Args[i+1]
+		if a == "--agent-engine" && i+1 < len(os.Args) {
+			engine = os.Args[i+1]
 		}
 	}
+	if settings, _ := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".kiro", "settings", "cli.json")); !strings.Contains(string(settings), `"app.disableAutoupdates": true`) {
+		fmt.Fprintln(os.Stderr, "auto-update not disabled")
+		os.Exit(4)
+	}
+	var agent struct {
+		Name   string   `json:"name"`
+		Model  string   `json:"model"`
+		Prompt string   `json:"prompt"`
+		Tools  []string `json:"tools"`
+	}
+	activeMode := "vibe"
 
 	in := bufio.NewReader(os.Stdin)
 	out := bufio.NewWriter(os.Stdout)
@@ -70,7 +83,27 @@ func TestKiroHelperProcess(t *testing.T) {
 				continue
 			}
 			send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "s1"}})
+		case "session/set_config_option":
+			params, _ := msg["params"].(map[string]any)
+			value, _ := params["value"].(string)
+			// Like Kiro, only an agent that exists in HOME can become the mode.
+			data, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".kiro", "agents", value+".json"))
+			if mode != "nomode" && params["configId"] == "mode" && err == nil && json.Unmarshal(data, &agent) == nil && agent.Name == value {
+				activeMode = value
+				// Mimic kiro-cli's backup copies of loaded agent files.
+				agentPath := filepath.Join(os.Getenv("HOME"), ".kiro", "agents", value+".json")
+				os.WriteFile(agentPath+".bak", data, 0o600)
+				os.WriteFile(agentPath+".bak.1", data, 0o600)
+			}
+			send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"configOptions": []map[string]any{
+				{"id": "mode", "currentValue": activeMode},
+			}}})
 		case "session/prompt":
+			if !strings.HasPrefix(activeMode, kiroAgentPrefix) {
+				// A real default agent would now run tools; make it loud.
+				send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -1, "message": "prompted on default agent"}})
+				continue
+			}
 			if mode == "crash" {
 				fmt.Fprintln(os.Stderr, "fake agent crashed")
 				os.Exit(3)
@@ -93,9 +126,17 @@ func TestKiroHelperProcess(t *testing.T) {
 
 			update("agent_thought_chunk", "thinking")
 			update("tool_call", "ignored")
-			update("agent_message_chunk", "model="+model+" ")
+			update("agent_message_chunk", fmt.Sprintf("engine=%s model=%s tools=%d system=%q ", engine, agent.Model, len(agent.Tools), agent.Prompt))
 			update("agent_message_chunk", fmt.Sprintf("permission=%v ", outcome["optionId"]))
 			update("agent_message_chunk", fmt.Sprintf("prompt_len=%d", len(text)))
+			for _, kind := range []string{"turn_completion", "session_usage"} {
+				send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+					"sessionId": "s1",
+					"update": map[string]any{"sessionUpdate": "session_info_update", "_meta": map[string]any{"kiro": map[string]any{
+						"kind": kind, "promptTurnSummaries": []map[string]any{{"usage": 0.25}},
+					}}},
+				}})
+			}
 			stop := "end_turn"
 			if mode == "length" {
 				stop = "max_tokens"
@@ -107,7 +148,7 @@ func TestKiroHelperProcess(t *testing.T) {
 
 func newTestKiroProvider(t *testing.T, mode string) *KiroProvider {
 	t.Helper()
-	p := NewKiroProvider(KiroConfig{Enabled: true, Models: []string{"auto", "kiro/claude-sonnet-4.6"}, TimeoutSeconds: 10, WorkDir: t.TempDir()})
+	p := NewKiroProvider(KiroConfig{Enabled: true, Models: []string{"auto", "kiro/claude-sonnet-4.6"}, TimeoutSeconds: 10, WorkDir: t.TempDir(), HomeDir: t.TempDir()})
 	p.newCmd = func(ctx context.Context, _ string, args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestKiroHelperProcess$", "--"}, args...)...)
 		cmd.Env = append(os.Environ(), "GO_KIRO_HELPER=1", "GO_KIRO_MODE="+mode)
@@ -137,7 +178,7 @@ func postChat(h http.Handler, body string) *httptest.ResponseRecorder {
 
 func TestKiroNonStream(t *testing.T) {
 	_, h, _ := kiroTestServer(t, "")
-	rec := postChat(h, `{"model":"kiro/claude-sonnet-4.6","messages":[{"role":"user","content":"hello"}]}`)
+	rec := postChat(h, `{"model":"kiro/claude-sonnet-4.6","messages":[{"role":"system","content":"be terse"},{"role":"user","content":"hello"}]}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body)
 	}
@@ -146,7 +187,7 @@ func TestKiroNonStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg := res.Choices[0].Message
-	if got := msg.Content.PlainText(); got != "model=claude-sonnet-4.6 permission=no prompt_len=5" {
+	if got := msg.Content.PlainText(); got != `engine=v3 model=claude-sonnet-4.6 tools=0 system="be terse" permission=no prompt_len=5` {
 		t.Fatalf("content = %q", got)
 	}
 	if msg.ReasoningContent != "thinking" || res.Choices[0].FinishReason != "stop" || res.Model != "kiro/claude-sonnet-4.6" {
@@ -164,7 +205,7 @@ func TestKiroStream(t *testing.T) {
 	for _, want := range []string{
 		`"delta":{"role":"assistant"}`,
 		`"reasoning_content":"thinking"`,
-		`"content":"model=auto "`,
+		`"content":"engine=v3 model= tools=0 system=\"You are a helpful assistant`,
 		`"content":"permission=no "`,
 		`"finish_reason":"length"`,
 		`"usage":{`,
@@ -187,6 +228,7 @@ func TestKiroErrors(t *testing.T) {
 	}{
 		{"auth", "auth", `{"model":"kiro/auto","stream":true,"messages":[{"role":"user","content":"hi"}]}`, 503, "kiro_auth_required"},
 		{"crash", "crash", `{"model":"kiro/auto","messages":[{"role":"user","content":"hi"}]}`, 502, "kiro_exited"},
+		{"agent not activated", "nomode", `{"model":"kiro/auto","stream":true,"messages":[{"role":"user","content":"hi"}]}`, 502, "kiro_error"},
 		{"unknown model", "", `{"model":"kiro/nope","messages":[{"role":"user","content":"hi"}]}`, 404, ""},
 		{"tools", "", `{"model":"kiro/auto","tools":[{"type":"function","function":{"name":"f"}}],"messages":[{"role":"user","content":"hi"}]}`, 400, ""},
 		{"image", "", `{"model":"kiro/auto","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}`, 400, ""},
@@ -245,11 +287,11 @@ func TestKiroModelsListed(t *testing.T) {
 }
 
 func TestKiroPromptFromMessages(t *testing.T) {
-	single, err := kiroPromptFromMessages([]Message{{Role: "user", Content: TextContent("just this")}})
-	if err != nil || single != "just this" {
-		t.Fatalf("single = %q, %v", single, err)
+	sys, single, err := kiroPromptFromMessages([]Message{{Role: "user", Content: TextContent("just this")}})
+	if err != nil || single != "just this" || sys != "" {
+		t.Fatalf("single = %q, %q, %v", sys, single, err)
 	}
-	multi, err := kiroPromptFromMessages([]Message{
+	sys, multi, err := kiroPromptFromMessages([]Message{
 		{Role: "system", Content: TextContent("be brief")},
 		{Role: "user", Content: TextContent("2+2?")},
 		{Role: "assistant", Content: TextContent("4")},
@@ -258,7 +300,10 @@ func TestKiroPromptFromMessages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"### System\nbe brief", "### User\n2+2?", "### Assistant\n4", "### User\ntimes 10"} {
+	if sys != "be brief" || strings.Contains(multi, "be brief") {
+		t.Fatalf("system must go to the agent prompt only: sys=%q\n%s", sys, multi)
+	}
+	for _, want := range []string{"### User\n2+2?", "### Assistant\n4", "### User\ntimes 10"} {
 		if !strings.Contains(multi, want) {
 			t.Fatalf("transcript missing %q:\n%s", want, multi)
 		}
@@ -276,7 +321,7 @@ func TestKiroRunHonorsContextCancel(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := p.Run(ctx, "auto", "hi", func(kiroDelta) error { return nil }); err == nil {
+	if _, err := p.Run(ctx, kiroTurn{model: "auto", prompt: "hi"}, func(kiroDelta) error { return nil }); err == nil {
 		t.Fatal("expected context error while waiting for a slot")
 	}
 }
@@ -307,5 +352,89 @@ func TestKiroConfigWithEnv(t *testing.T) {
 	}
 	if !kiroConfigWithEnv(KiroConfig{Enabled: true}, env("false")).Enabled {
 		t.Fatal("env must not disable a config opt-in")
+	}
+}
+
+func TestKiroCreditsAndCleanup(t *testing.T) {
+	p := newTestKiroProvider(t, "")
+	res, err := p.Run(context.Background(), kiroTurn{model: "auto", prompt: "hi"}, func(kiroDelta) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	// turn_completion counts once; the session_usage running total must not.
+	if res.credits != 0.25 || res.stopReason != "end_turn" {
+		t.Fatalf("result = %+v", res)
+	}
+	left, _ := os.ReadDir(p.workDir)
+	if len(left) != 0 {
+		t.Fatalf("scratch dirs not removed: %v", left)
+	}
+	agents, _ := os.ReadDir(filepath.Join(p.home, ".kiro", "agents"))
+	if len(agents) != 0 {
+		t.Fatalf("per-request agent files not removed: %v", agents)
+	}
+}
+
+func TestKiroConcurrentRequestsUseOwnAgents(t *testing.T) {
+	_, h, _ := kiroTestServer(t, "")
+	errs := make(chan string, 6)
+	for i := 0; i < 6; i++ {
+		go func(i int) {
+			model := []string{"kiro/auto", "kiro/claude-sonnet-4.6"}[i%2]
+			sys := fmt.Sprintf("sys-%d", i)
+			rec := postChat(h, fmt.Sprintf(`{"model":%q,"messages":[{"role":"system","content":%q},{"role":"user","content":"hi"}]}`, model, sys))
+			want := fmt.Sprintf("system=%q", sys)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), strings.ReplaceAll(want, `"`, `\"`)) {
+				errs <- fmt.Sprintf("request %d: %d %s", i, rec.Code, rec.Body)
+				return
+			}
+			errs <- ""
+		}(i)
+	}
+	for i := 0; i < 6; i++ {
+		if e := <-errs; e != "" {
+			t.Fatal(e)
+		}
+	}
+}
+
+func TestKiroPruneOldHomeEntries(t *testing.T) {
+	p := newTestKiroProvider(t, "")
+	if err := p.ensureHome(); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * kiroPruneAge)
+	mk := func(rel string, mtime time.Time) string {
+		path := filepath.Join(p.home, ".kiro", rel)
+		os.MkdirAll(filepath.Dir(path), 0o700)
+		os.WriteFile(path, []byte("x"), 0o600)
+		os.Chtimes(path, mtime, mtime)
+		return path
+	}
+	oldLog := mk("logs/run-old", old)
+	newLog := mk("logs/run-new", time.Now())
+	oldAgent := mk("agents/gw-dead.json", old)
+	userAgent := mk("agents/custom.json", old)
+	settings := filepath.Join(p.home, ".kiro", "settings", "cli.json")
+
+	p.maybePrune(time.Now())
+	for path, want := range map[string]bool{oldLog: false, newLog: true, oldAgent: false, userAgent: true, settings: true} {
+		if _, err := os.Stat(path); (err == nil) != want {
+			t.Fatalf("%s exists=%v want %v", path, err == nil, want)
+		}
+	}
+	// A second prune right away is rate-limited.
+	again := mk("logs/run-old-2", old)
+	p.maybePrune(time.Now())
+	if _, err := os.Stat(again); err != nil {
+		t.Fatal("prune must be rate-limited")
+	}
+}
+
+func TestKiroEnvIsolatesHome(t *testing.T) {
+	env := kiroEnv([]string{"HOME=/root", "TMPDIR=/tmp", "XDG_CONFIG_HOME=/root/.config", "KIRO_API_KEY=k", "PATH=/bin"}, "/scratch/home", "/scratch/tmp")
+	got := strings.Join(env, " ")
+	if got != "KIRO_API_KEY=k PATH=/bin HOME=/scratch/home TMPDIR=/scratch/tmp" {
+		t.Fatalf("env = %s", got)
 	}
 }

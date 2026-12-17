@@ -66,29 +66,33 @@ func handleKiroChat(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, 
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "n > 1 is not supported for kiro models")
 		return
 	}
-	prompt, err := kiroPromptFromMessages(req.Messages)
+	system, prompt, err := kiroPromptFromMessages(req.Messages)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
 
-	log.Printf("%s model=%s stream=%t", colorize("[KIRO]", ansiBlue), sanitizeLogField(model), req.Stream)
-	// Kiro reports credits, not tokens, so only the request count is real.
+	turn := kiroTurn{model: model, system: system, prompt: prompt}
+	// Kiro reports credits, not tokens, so only the request count is real;
+	// credits are logged per turn instead.
 	defer usage.Record(0, 0, 0, 0)
 
+	var res kiroResult
 	if req.Stream {
 		includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
-		kiroStream(w, r, kiro, model, req.Model, prompt, cfg, includeUsage)
-		return
+		res = kiroStream(w, r, kiro, turn, req.Model, cfg, includeUsage)
+	} else {
+		res = kiroNonStream(w, r, kiro, turn, req.Model, cfg)
 	}
-	kiroNonStream(w, r, kiro, model, req.Model, prompt, cfg)
+	log.Printf("%s model=%s stream=%t stop=%s credits=%.4f", colorize("[KIRO]", ansiBlue),
+		sanitizeLogField(model), req.Stream, sanitizeLogField(res.stopReason), res.credits)
 }
 
-func kiroStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, model, clientModel, prompt string, cfg *Config, includeUsage bool) {
+func kiroStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, turn kiroTurn, clientModel string, cfg *Config, includeUsage bool) kiroResult {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "server_error", "streaming not supported")
-		return
+		return kiroResult{}
 	}
 	streamID := genStreamID()
 	created := time.Now().Unix()
@@ -112,7 +116,7 @@ func kiroStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, mode
 		writeSSE(w, flusher, chunk(StreamDelta{Role: "assistant"}, nil))
 	}
 
-	stopReason, err := kiro.Run(r.Context(), model, prompt, func(d kiroDelta) error {
+	res, err := kiro.Run(r.Context(), turn, func(d kiroDelta) error {
 		start()
 		delta := StreamDelta{Content: d.text}
 		if d.reasoning {
@@ -124,15 +128,15 @@ func kiroStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, mode
 	if err != nil {
 		if !started {
 			writeKiroError(w, err)
-			return
+			return res
 		}
 		log.Printf("%s stream failed: %v", colorize("[KIRO]", ansiRed), err)
 		writeSSEError(w, flusher, "kiro_stream_error", "kiro stream error")
-		return
+		return res
 	}
 
 	start()
-	finish := kiroFinishReason(stopReason)
+	finish := kiroFinishReason(res.stopReason)
 	writeSSE(w, flusher, chunk(StreamDelta{}, &finish))
 	if includeUsage {
 		writeSSE(w, flusher, ChatStreamChunk{
@@ -145,11 +149,12 @@ func kiroStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, mode
 	if cfg.Debug {
 		log.Printf("%s %s", colorize("[DEBUG]", ansiDim), colorize(">> [DONE]", ansiGreen))
 	}
+	return res
 }
 
-func kiroNonStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, model, clientModel, prompt string, cfg *Config) {
+func kiroNonStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, turn kiroTurn, clientModel string, cfg *Config) kiroResult {
 	var text, reasoning strings.Builder
-	stopReason, err := kiro.Run(r.Context(), model, prompt, func(d kiroDelta) error {
+	res, err := kiro.Run(r.Context(), turn, func(d kiroDelta) error {
 		if d.reasoning {
 			reasoning.WriteString(d.text)
 		} else {
@@ -159,22 +164,23 @@ func kiroNonStream(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, m
 	})
 	if err != nil {
 		writeKiroError(w, err)
-		return
+		return res
 	}
 	msg := Message{Role: "assistant", Content: TextContent(text.String()), ReasoningContent: reasoning.String()}
-	res := ChatResponse{
+	out := ChatResponse{
 		ID:      genStreamID(),
 		Object:  "chat.completion",
 		Created: time.Now().Unix(),
 		Model:   clientModel,
-		Choices: []Choice{{Index: 0, Message: msg, FinishReason: kiroFinishReason(stopReason)}},
+		Choices: []Choice{{Index: 0, Message: msg, FinishReason: kiroFinishReason(res.stopReason)}},
 	}
 	if cfg.Debug {
-		raw, _ := json.Marshal(res)
+		raw, _ := json.Marshal(out)
 		log.Printf("%s %s %s", colorize("[DEBUG]", ansiDim), colorize(">> response", ansiGreen), colorize(string(raw), ansiCyan))
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(res)
+	json.NewEncoder(w).Encode(out)
+	return res
 }
 
 func writeKiroError(w http.ResponseWriter, err error) {

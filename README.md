@@ -188,9 +188,10 @@ kiro:
   # max_concurrent: 4                 # simultaneous kiro-cli processes
   # timeout_seconds: 300              # per request
   # work_dir: /tmp                    # parent of per-request scratch dirs
+  # home_dir: /tmp/cmdcode2api-kiro-home  # private HOME for kiro-cli (~420 MB)
 ```
 
-`KIRO_ENABLED=true` in the environment also enables it without touching `config.yaml` (the environment can enable but never disable). Authenticate `kiro-cli` with the `KIRO_API_KEY` environment variable (recommended for containers) or with `kiro-cli login` for the user that runs the gateway. The Docker image ships `kiro-cli` (pinned by the `KIRO_CLI_VERSION` build arg; `--build-arg INSTALL_KIRO_CLI=false` leaves it out), so a container only needs the key:
+`KIRO_ENABLED=true` in the environment also enables it without touching `config.yaml` (the environment can enable but never disable). Authenticate `kiro-cli` with the `KIRO_API_KEY` environment variable. `kiro-cli login` does not work here, because `kiro-cli` runs with the gateway's own private `HOME` (see below). The Docker image ships `kiro-cli` (pinned by the `KIRO_CLI_VERSION` build arg; `--build-arg INSTALL_KIRO_CLI=false` leaves it out), so a container only needs the key:
 
 ```bash
 docker run -d -p 11434:11434 -v cmdcode2api-data:/data -e KIRO_API_KEY cmdcode2api
@@ -198,13 +199,15 @@ docker run -d -p 11434:11434 -v cmdcode2api-data:/data -e KIRO_API_KEY cmdcode2a
 
 How it works and what it does not do:
 
-- Each request starts one `kiro-cli acp --agent-engine v2 --model <id> --trust-tools=` process in an empty scratch directory, runs one prompt turn, and kills the process. The OpenAI `messages` are replayed into a single text prompt, since an ACP session starts with no history. Expect a few seconds of startup on top of model latency.
-- Plain-text chat only. `tools`, image content, and `n > 1` are rejected with `400`: Kiro is an agent that runs its own tools and cannot hand tool calls back to the client.
-- No Kiro tool is trusted and every permission request is rejected, so the agent cannot read files outside its scratch directory or run commands on the gateway host.
-- Kiro reports credits rather than tokens, so `usage` is always zero; only the request count is recorded. Kiro requests are not part of the Command Code account rotation, quota, or WebUI.
+- Each request runs one `kiro-cli acp --agent-engine v3` process with an empty scratch directory as its working directory, runs one prompt turn, and kills the process. Before that, it writes its own custom agent: a uniquely named file with no tools, MCP servers or resources, carrying the requested model and the client's system messages as its prompt. The session is switched to that agent before prompting. If the switch is not confirmed, the request fails with `502` instead of running Kiro's default agent.
+- This matters because Kiro's default v3 agent runs shell commands it considers read-only (such as `whoami`) without asking for permission. Every permission request is still rejected as a second layer of defense.
+- `kiro-cli` runs with a private `HOME` (`home_dir`) shared by all requests, which keeps the host's `~/.kiro` (MCP servers, skills, steering) out of gateway sessions. The first request unpacks a ~420 MB runtime there and takes a few seconds longer. Auto-update is turned off in that `HOME`, and session and log entries older than an hour are pruned.
+- The other OpenAI `messages` are replayed into a single text prompt, since an ACP session starts with no history. Expect a few seconds of startup on top of model latency.
+- Plain-text chat only. `tools`, image content, and `n > 1` are rejected with `400`: the agent has no tools and cannot hand tool calls back to the client.
+- Kiro bills credits rather than tokens, so `usage` is always zero and only the request count is recorded. Credits per turn are written to the log (`[KIRO] ... credits=0.0123`). Kiro requests are not part of the Command Code account rotation, quota, or WebUI.
 - `kiro-cli` 3.x needs glibc 2.26 or newer, which is why the runtime image is Debian-based.
 
-Errors use the OpenAI shape: `503 kiro_unavailable` (binary missing), `503 kiro_auth_required` (not logged in), `502 kiro_exited` / `kiro_error` (agent failure).
+Errors use the OpenAI shape: `503 kiro_unavailable` (binary missing), `503 kiro_auth_required` (`KIRO_API_KEY` missing or invalid), `502 kiro_exited` / `kiro_error` (agent failure).
 
 ## Client keys
 

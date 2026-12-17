@@ -247,16 +247,31 @@ cục bộ. Mỗi flow thành công **append** một account; key trùng là no-
   `kiroDispatch` khi đó trả thẳng handler Command Code (đường CC không đổi).
 - `kiroDispatch` đọc body, model có tiền tố `kiro/` thì đi `handleKiroChat`,
   ngược lại khôi phục body và chuyển cho `handleChatCompletions`.
-- Mỗi request spawn `kiro-cli acp --agent-engine v2 --model <id> --trust-tools=`
-  trong thư mục scratch rỗng, chạy `initialize` → `session/new` →
-  `session/prompt`, rồi kill process. Dùng v2 vì v3 bỏ qua `--model` và
-  `--trust-tools` qua ACP.
+- Provider có một `HOME` riêng dùng chung (`home_dir`, mặc định
+  `<tmp>/cmdcode2api-kiro-home`). Lần chạy đầu kiro-cli giải nén runtime
+  ~420 MB và mất ~6s vào đó, nên không tạo HOME mới mỗi request.
+  `ensureHome` ghi `.kiro/settings/cli.json` tắt auto-update (nếu không, mỗi
+  lần spawn kiro-cli tải ~150 MB update rồi bỏ dở); `maybePrune` xóa
+  session/log/agent `gw-*` cũ hơn 1 giờ, tối đa 10 phút một lần.
+- Mỗi request: scratch dir (`work/` làm cwd rỗng, `tmp/` làm `TMPDIR`) và một
+  agent `home/.kiro/agents/gw-<hex>.json` không tool, không MCP, mang model
+  (bỏ trống với `auto`) và system prompt của client; xóa khi xong. Tên riêng
+  để request song song không ghi đè nhau.
+- Spawn `kiro-cli acp --agent-engine v3 --auth-method cli` với `HOME` đó (bỏ
+  mọi `XDG_*`, nên chỉ xác thực được bằng `KIRO_API_KEY`), chạy `initialize` →
+  `session/new` → `session/set_config_option` (mode = `gw-<hex>`) →
+  `session/prompt`, rồi kill process.
+- **Fail closed:** nếu kết quả `set_config_option` không xác nhận đúng mode
+  `gw-<hex>` thì không prompt. Agent mặc định của v3 tự chạy lệnh shell "chỉ
+  đọc" (vd `whoami`) mà không xin permission.
+- Credit lấy từ `session_info_update` có `_meta.kiro.kind = turn_completion`
+  (không cộng `session_usage` vì đó là tổng dồn), chỉ ghi log.
 - `acpConn`: goroutine đọc stdout chuyển response về call đang chờ, còn
   `session/update` đi qua channel để chỉ goroutine handler ghi `ResponseWriter`.
   `session/request_permission` luôn bị từ chối; method khác trả `-32601`.
 - Header SSE chỉ gửi khi có delta đầu tiên, nên lỗi trước đó vẫn là HTTP error
   chuẩn OpenAI (cùng tinh thần bất biến "failover trước byte đầu").
-- Giới hạn: chỉ text, không client tools, usage = 0 (Kiro tính credit).
+- Giới hạn: chỉ text, không client tools, usage token = 0 (Kiro tính credit).
 
 ## 13. Chạy sau reverse proxy
 
