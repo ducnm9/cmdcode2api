@@ -126,12 +126,15 @@ jobs:
           IMAGE_REF: ${{ steps.image.outputs.ref }}
           # Optional: when set, the Kiro backend (kiro/* models) is enabled.
           KIRO_API_KEY: ${{ secrets.KIRO_API_KEY }}
+          # Optional repository variable: "true" gives Kiro its built-in
+          # tools with every permission approved (kiro.trust_all_tools).
+          KIRO_TRUST_ALL_TOOLS: ${{ vars.KIRO_TRUST_ALL_TOOLS }}
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT }}
-          envs: IMAGE_REF,KIRO_API_KEY
+          envs: IMAGE_REF,KIRO_API_KEY,KIRO_TRUST_ALL_TOOLS
           script_stop: true
           script: |
             set -euo pipefail
@@ -149,6 +152,9 @@ jobs:
               if [ -n "${KIRO_API_KEY:-}" ]; then
                 printf "KIRO_API_KEY='%s'\n" "$KIRO_API_KEY"
                 printf 'KIRO_ENABLED=true\n'
+                if [ "${KIRO_TRUST_ALL_TOOLS:-}" = "true" ]; then
+                  printf 'KIRO_TRUST_ALL_TOOLS=true\n'
+                fi
               fi
             } > .env
             chmod 600 .env
