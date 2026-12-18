@@ -181,7 +181,7 @@ func (h *kiroNativeHub) begin(ctx context.Context, turn kiroTurn, tools []CCTool
 	h.mu.Unlock()
 
 	agentName := kiroAgentPrefix + suffix
-	agentFile, err := writeKiroAgent(p.home, agentName, turn)
+	agentFile, err := p.writeAgent(agentName, turn)
 	if err != nil {
 		h.end(t)
 		return nil, timing, err

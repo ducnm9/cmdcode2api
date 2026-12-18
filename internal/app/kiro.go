@@ -38,6 +38,12 @@ import (
 // switch is not confirmed the request fails closed. Permission requests are
 // still rejected as a second layer.
 //
+// trust_all_tools reverses this on purpose: agents get every built-in tool
+// ("*", shell and files included) and every permission request is approved,
+// like kiro-cli --trust-all-tools. Tools then run on the gateway host, in the
+// session's scratch directory, for anyone holding a client key, which is why
+// it is opt-in.
+//
 // kiro-cli runs with a gateway-owned HOME, shared by all requests. Sharing
 // matters: the first launch in a HOME unpacks a ~420 MB runtime and takes
 // ~6s, so a per-request HOME would repeat that every time. Being private, it
@@ -91,6 +97,10 @@ type KiroConfig struct {
 	// calls them natively (kiro_native.go); nil means on, false falls back
 	// to text emulation (kiro_tools.go).
 	NativeTools *bool `yaml:"native_tools,omitempty"`
+	// TrustAllTools gives Kiro all of its built-in tools (shell, files, web)
+	// and approves every permission request, like kiro-cli
+	// --trust-all-tools. Off by default: the tools run on the gateway host.
+	TrustAllTools bool `yaml:"trust_all_tools,omitempty"`
 }
 
 type kiroCommandFactory func(ctx context.Context, name string, args ...string) *exec.Cmd
@@ -112,6 +122,9 @@ type KiroProvider struct {
 	pool   *kiroPool      // nil when prewarm is 0
 	native *kiroNativeHub // nil when native tools are off
 
+	// trustAll enables Kiro's built-in tools and approves every permission.
+	trustAll bool
+
 	getenv func(string) string
 	stats  kiroStats
 }
@@ -129,6 +142,8 @@ func NewKiroProvider(cfg KiroConfig) *KiroProvider {
 		home:    strings.TrimSpace(cfg.HomeDir),
 		newCmd:  exec.CommandContext,
 		getenv:  os.Getenv,
+
+		trustAll: cfg.TrustAllTools,
 	}
 	if p.home == "" {
 		p.home = filepath.Join(os.TempDir(), "cmdcode2api-kiro-home")
@@ -235,6 +250,8 @@ type kiroTurn struct {
 	prompt string
 	// mcpTools lets the agent use the gateway's MCP tools (native mode).
 	mcpTools bool
+	// trustAll gives the agent every built-in tool; set by writeAgent.
+	trustAll bool
 }
 
 // kiroResult is what a finished turn reports.
@@ -315,7 +332,7 @@ func (p *KiroProvider) Run(ctx context.Context, turn kiroTurn, onDelta func(kiro
 			return res, err
 		}
 		agentName := kiroAgentPrefix + suffix
-		agentFile, err := writeKiroAgent(p.home, agentName, turn)
+		agentFile, err := p.writeAgent(agentName, turn)
 		if err != nil {
 			return res, err
 		}
@@ -508,6 +525,7 @@ func (p *KiroProvider) startSession(rpcCtx, procCtx context.Context, agentName s
 	}
 	conn := newACPConn(stdin)
 	conn.allowGatewayTools.Store(len(mcpServers) > 0)
+	conn.trustAll.Store(p.trustAll)
 	go conn.readLoop(bufio.NewReaderSize(stdout, 64*1024))
 	s := &kiroSession{cmd: cmd, conn: conn, stdin: stdin, stderr: stderr, cancel: cancel, dir: dir}
 	defer func() {
@@ -586,7 +604,11 @@ func (p *KiroProvider) ensureHome() error {
 			return
 		}
 		if p.pool != nil {
-			if _, err := writeKiroAgent(p.home, kiroPoolAgent, kiroTurn{system: kiroPoolSystemPrompt}); err != nil {
+			system := kiroPoolSystemPrompt
+			if p.trustAll {
+				system = kiroPoolTrustedSystemPrompt
+			}
+			if _, err := p.writeAgent(kiroPoolAgent, kiroTurn{system: system}); err != nil {
 				p.homeErr = err
 			}
 		}
@@ -623,23 +645,36 @@ func (p *KiroProvider) maybePrune(now time.Time) {
 	}
 }
 
+// writeAgent writes an agent file with the provider's tool policy applied.
+func (p *KiroProvider) writeAgent(name string, turn kiroTurn) (string, error) {
+	turn.trustAll = p.trustAll
+	return writeKiroAgent(p.home, name, turn)
+}
+
 // writeKiroAgent writes one request's agent: no tools, MCP servers or
-// resources, so the model can answer but never act. "auto" omits the model
-// so Kiro's router picks one. It returns the file path for removal.
+// resources, so the model can answer but never act, unless turn.trustAll.
+// "auto" omits the model so Kiro's router picks one. It returns the file
+// path for removal.
 func writeKiroAgent(home, name string, turn kiroTurn) (string, error) {
 	dir := filepath.Join(home, ".kiro", "agents")
 	system := strings.TrimSpace(turn.system)
 	if system == "" {
 		system = kiroDefaultSystemPrompt
-		if turn.mcpTools {
+		if turn.mcpTools || turn.trustAll {
 			system = kiroToolBasePrompt
 		}
 	}
-	// Only the gateway's own MCP server is ever allowed: Kiro's built-in
-	// tools (shell, files) stay off in every mode.
+	// Without trustAll only the gateway's own MCP server is ever allowed:
+	// Kiro's built-in tools (shell, files) stay off.
 	tools := []string{}
 	description := "Chat-only agent for the cmdcode2api gateway (no tools)"
-	if turn.mcpTools {
+	switch {
+	case turn.trustAll:
+		// "*" covers the built-in tools and every MCP server, the gateway's
+		// own included; allowedTools "*" means Kiro asks no permission.
+		tools = []string{"*"}
+		description = "Agent for the cmdcode2api gateway with every tool trusted"
+	case turn.mcpTools:
 		tools = []string{"@" + kiroMCPServerName}
 		description = "Agent for the cmdcode2api gateway; only the client's tools, via the gateway"
 	}
@@ -905,6 +940,8 @@ type acpConn struct {
 	// allowGatewayTools approves permission requests for the gateway's own
 	// MCP tools; set only for native-tools sessions.
 	allowGatewayTools atomic.Bool
+	// trustAll approves every permission request (trust_all_tools).
+	trustAll atomic.Bool
 }
 
 func newACPConn(w io.Writer) *acpConn {
@@ -1036,13 +1073,14 @@ func (c *acpConn) dispatch(line []byte) {
 
 // answerAgentRequest replies to requests the agent sends to the client. The
 // gateway advertises no fs or terminal capability and rejects every tool
-// permission, except, in a native-tools session, calls to the gateway's own
-// MCP server: those only hand the call back to the client.
+// permission, except calls to the gateway's own MCP server in a native-tools
+// session (those only hand the call back to the client) and everything
+// under trust_all_tools.
 func (c *acpConn) answerAgentRequest(msg acpMessage) {
 	reply := map[string]any{"jsonrpc": "2.0", "id": msg.ID}
 	if msg.Method == "session/request_permission" {
 		outcome := rejectPermissionOutcome(msg.Params)
-		if c.allowGatewayTools.Load() && isGatewayToolPermission(msg.Params) {
+		if c.trustAll.Load() || (c.allowGatewayTools.Load() && isGatewayToolPermission(msg.Params)) {
 			outcome = allowOncePermissionOutcome(msg.Params)
 		}
 		reply["result"] = map[string]any{"outcome": outcome}
@@ -1085,9 +1123,13 @@ func allowOncePermissionOutcome(params json.RawMessage) map[string]string {
 		} `json:"options"`
 	}
 	_ = json.Unmarshal(params, &req)
-	for _, o := range req.Options {
-		if o.Kind == "allow_once" {
-			return map[string]string{"outcome": "selected", "optionId": o.OptionID}
+	// allow_once is preferred so no approval outlives the request; an agent
+	// offering only allow_always still gets an approval.
+	for _, kind := range []string{"allow_once", "allow_always"} {
+		for _, o := range req.Options {
+			if o.Kind == kind {
+				return map[string]string{"outcome": "selected", "optionId": o.OptionID}
+			}
 		}
 	}
 	return rejectPermissionOutcome(params)
@@ -1164,6 +1206,11 @@ func kiroConfigWithEnv(cfg KiroConfig, getenv func(string) string) KiroConfig {
 	if strings.TrimSpace(cfg.HomeDir) == "" {
 		cfg.HomeDir = strings.TrimSpace(getenv("KIRO_HOME_DIR"))
 	}
+	// Like KIRO_ENABLED, the environment can only turn this on.
+	switch strings.ToLower(strings.TrimSpace(getenv("KIRO_TRUST_ALL_TOOLS"))) {
+	case "1", "true", "yes", "on":
+		cfg.TrustAllTools = true
+	}
 	return cfg
 }
 
@@ -1179,5 +1226,8 @@ func logKiroStartup(p *KiroProvider) {
 	if p.pool != nil {
 		prewarm = p.pool.size
 	}
-	log.Printf("%s enabled: binary=%s models=%s prewarm=%d home=%s", colorize("[KIRO]", ansiBlue), p.binary, strings.Join(p.models, ","), prewarm, p.home)
+	log.Printf("%s enabled: binary=%s models=%s prewarm=%d trust_all_tools=%t home=%s", colorize("[KIRO]", ansiBlue), p.binary, strings.Join(p.models, ","), prewarm, p.trustAll, p.home)
+	if p.trustAll {
+		log.Printf("%s kiro trust_all_tools is on: any client key can make Kiro run shell commands and edit files on this host", colorize("[WARN]", ansiYellow))
+	}
 }

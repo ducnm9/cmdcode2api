@@ -308,6 +308,15 @@ cục bộ. Mỗi flow thành công **append** một account; key trùng là no-
     bỏ qua). `acpConn.allowGatewayTools` chỉ bật cho session native, và chỉ
     duyệt `allow_once` khi title là `@gw/...` và `serverName` là `gw`. Mọi
     permission khác vẫn bị từ chối.
+- `trust_all_tools` (`KIRO_TRUST_ALL_TOOLS=true`, mặc định tắt) đảo ngược cơ
+  chế khóa trên, tương đương `kiro-cli --trust-all-tools`. `writeAgent` ghi
+  agent với `tools`/`allowedTools` = `["*"]` (gồm tool có sẵn như shell, file,
+  web fetch, và cả MCP `@gw`). `acpConn.trustAll` duyệt mọi permission
+  (ưu tiên `allow_once`, nếu không có thì `allow_always`). Agent pool dùng
+  prompt `kiroPoolTrustedSystemPrompt`, không có câu "không có tool". Đo thực
+  tế với kiro-cli 3.11: có `allowedTools: ["*"]` thì Kiro chạy shell và fetch
+  không hỏi permission. Tool chạy trên máy chủ gateway, cwd là scratch dir của
+  request. Tool call có sẵn không trả về client (`parseKiroUpdate` bỏ qua).
   - Đo trên kiro-cli 3.11: tool gọi song song được thực thi lần lượt (mỗi lúc
     chỉ một call chờ); tool bị giữ 150s vẫn không timeout.
   - Lịch sử tool khi phát lại được ghi dạng ghi chú

@@ -68,6 +68,15 @@ phải giải nén). Gateway cũng giữ sẵn 1 process kiro-cli (khoảng 350�
 `config.yaml` để tắt nếu VPS thiếu RAM. Thời gian từng bước xem trong log:
 `docker compose logs cmdcode2api | grep KIRO`.
 
+Muốn Kiro tự dùng tool có sẵn (shell, đọc/ghi file, fetch web) và tự duyệt mọi
+permission, giống `kiro-cli --trust-all-tools`, thì tạo **repository variable**
+(không phải secret) `KIRO_TRUST_ALL_TOOLS` = `true` trong *Settings → Secrets
+and variables → Actions → Variables*, rồi deploy lại. Job deploy sẽ ghi
+`KIRO_TRUST_ALL_TOOLS=true` vào `.env`. Cách khác: đặt `kiro.trust_all_tools:
+true` trong `config.yaml`. Lưu ý: lệnh chạy **bên trong container trên VPS**
+với quyền của gateway, và ai có client key cũng dùng được. Chỉ bật khi client
+là người tin cậy. Log khởi động có dòng `[WARN] kiro trust_all_tools is on`.
+
 Vì GHCR package để **private**, VPS phải `docker login ghcr.io` trước khi pull —
 đó là lý do cần `GHCR_USERNAME` + `GHCR_TOKEN`. Token chỉ cần quyền đọc package.
 

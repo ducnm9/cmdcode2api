@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -225,5 +226,62 @@ func TestKiroGatewayToolPermission(t *testing.T) {
 	}
 	if out := answer(true, shell); !strings.Contains(out, `"optionId":"reject"`) {
 		t.Fatalf("built-in tools stay rejected even in native sessions: %s", out)
+	}
+}
+
+func TestKiroTrustAllToolsApprovesEveryPermission(t *testing.T) {
+	shell := json.RawMessage(`{"toolCall":{"title":"shell"},"options":[{"optionId":"accept","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}`)
+	alwaysOnly := json.RawMessage(`{"toolCall":{"title":"write"},"options":[{"optionId":"always","kind":"allow_always"},{"optionId":"reject","kind":"reject_once"}]}`)
+	answer := func(params json.RawMessage) string {
+		var buf strings.Builder
+		c := newACPConn(&buf)
+		c.trustAll.Store(true)
+		c.answerAgentRequest(acpMessage{ID: json.RawMessage(`7`), Method: "session/request_permission", Params: params})
+		return buf.String()
+	}
+	if out := answer(shell); !strings.Contains(out, `"optionId":"accept"`) {
+		t.Fatalf("trust_all_tools must approve built-in tools: %s", out)
+	}
+	if out := answer(alwaysOnly); !strings.Contains(out, `"optionId":"always"`) {
+		t.Fatalf("an allow_always-only request must still be approved: %s", out)
+	}
+}
+
+func TestWriteKiroAgentToolPolicy(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".kiro", "agents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	read := func(turn kiroTurn) map[string]any {
+		path, err := writeKiroAgent(home, "gw-policy", turn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var agent map[string]any
+		if err := json.Unmarshal(data, &agent); err != nil {
+			t.Fatal(err)
+		}
+		return agent
+	}
+	tools := func(a map[string]any) string {
+		b, _ := json.Marshal([]any{a["tools"], a["allowedTools"]})
+		return string(b)
+	}
+	if got := tools(read(kiroTurn{})); got != `[[],[]]` {
+		t.Fatalf("default agent must have no tools, got %s", got)
+	}
+	if got := tools(read(kiroTurn{mcpTools: true})); got != `[["@gw"],["@gw"]]` {
+		t.Fatalf("native agent must only reach the gateway, got %s", got)
+	}
+	trusted := read(kiroTurn{trustAll: true, mcpTools: true})
+	if got := tools(trusted); got != `[["*"],["*"]]` {
+		t.Fatalf("trusted agent must get every tool, got %s", got)
+	}
+	if strings.Contains(trusted["prompt"].(string), "no tools") {
+		t.Fatalf("trusted agent must not be told it has no tools: %q", trusted["prompt"])
 	}
 }

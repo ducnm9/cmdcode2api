@@ -448,6 +448,18 @@ func TestKiroConfigWithEnv(t *testing.T) {
 	if !kiroConfigWithEnv(KiroConfig{Enabled: true}, env("false")).Enabled {
 		t.Fatal("env must not disable a config opt-in")
 	}
+	trust := func(k string) string {
+		if k == "KIRO_TRUST_ALL_TOOLS" {
+			return "true"
+		}
+		return ""
+	}
+	if !kiroConfigWithEnv(KiroConfig{}, trust).TrustAllTools {
+		t.Fatal("KIRO_TRUST_ALL_TOOLS=true must enable trust_all_tools")
+	}
+	if kiroConfigWithEnv(KiroConfig{}, env("")).TrustAllTools {
+		t.Fatal("trust_all_tools must default to off")
+	}
 }
 
 func TestKiroCreditsAndCleanup(t *testing.T) {
