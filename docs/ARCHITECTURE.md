@@ -317,6 +317,11 @@ cục bộ. Mỗi flow thành công **append** một account; key trùng là no-
   tế với kiro-cli 3.11: có `allowedTools: ["*"]` thì Kiro chạy shell và fetch
   không hỏi permission. Tool chạy trên máy chủ gateway, cwd là scratch dir của
   request. Tool call có sẵn không trả về client (`parseKiroUpdate` bỏ qua).
+  - Request có `tools` của client (chế độ native) thì tool client được ưu
+    tiên: `writeKiroAgent` chỉ cấp `@gw`, `acpConn.trustAll` tắt cho session
+    đó. Lý do: tool có sẵn chạy trên máy gateway, nên model dễ tìm file của
+    client ở nhầm máy. Chế độ text emulation (`native_tools: false`) dùng
+    agent pool chung nên vẫn có tool có sẵn.
   - Đo trên kiro-cli 3.11: tool gọi song song được thực thi lần lượt (mỗi lúc
     chỉ một call chờ); tool bị giữ 150s vẫn không timeout.
   - Lịch sử tool khi phát lại được ghi dạng ghi chú

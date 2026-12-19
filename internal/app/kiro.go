@@ -525,7 +525,10 @@ func (p *KiroProvider) startSession(rpcCtx, procCtx context.Context, agentName s
 	}
 	conn := newACPConn(stdin)
 	conn.allowGatewayTools.Store(len(mcpServers) > 0)
-	conn.trustAll.Store(p.trustAll)
+	// A session given the gateway's MCP server serves client tools, which
+	// take precedence over trust_all_tools (see writeKiroAgent), so only
+	// gateway tool permissions are approved there.
+	conn.trustAll.Store(p.trustAll && len(mcpServers) == 0)
 	go conn.readLoop(bufio.NewReaderSize(stdout, 64*1024))
 	s := &kiroSession{cmd: cmd, conn: conn, stdin: stdin, stderr: stderr, cancel: cancel, dir: dir}
 	defer func() {
@@ -652,7 +655,8 @@ func (p *KiroProvider) writeAgent(name string, turn kiroTurn) (string, error) {
 }
 
 // writeKiroAgent writes one request's agent: no tools, MCP servers or
-// resources, so the model can answer but never act, unless turn.trustAll.
+// resources, so the model can answer but never act, unless turn.mcpTools
+// (client tools only) or turn.trustAll (every built-in tool).
 // "auto" omits the model so Kiro's router picks one. It returns the file
 // path for removal.
 func writeKiroAgent(home, name string, turn kiroTurn) (string, error) {
@@ -669,14 +673,18 @@ func writeKiroAgent(home, name string, turn kiroTurn) (string, error) {
 	tools := []string{}
 	description := "Chat-only agent for the cmdcode2api gateway (no tools)"
 	switch {
-	case turn.trustAll:
-		// "*" covers the built-in tools and every MCP server, the gateway's
-		// own included; allowedTools "*" means Kiro asks no permission.
-		tools = []string{"*"}
-		description = "Agent for the cmdcode2api gateway with every tool trusted"
 	case turn.mcpTools:
+		// Client tools win over trust_all_tools: they run where the client
+		// is (its workspace, its paths), while built-in tools run on the
+		// gateway host. Offering both lets the model pick a built-in one and
+		// look for the client's files on the wrong machine.
 		tools = []string{"@" + kiroMCPServerName}
 		description = "Agent for the cmdcode2api gateway; only the client's tools, via the gateway"
+	case turn.trustAll:
+		// "*" covers the built-in tools and every MCP server; allowedTools
+		// "*" means Kiro asks no permission.
+		tools = []string{"*"}
+		description = "Agent for the cmdcode2api gateway with every tool trusted"
 	}
 	agent := map[string]any{
 		"name":         name,

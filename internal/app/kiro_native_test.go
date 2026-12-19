@@ -277,7 +277,10 @@ func TestWriteKiroAgentToolPolicy(t *testing.T) {
 	if got := tools(read(kiroTurn{mcpTools: true})); got != `[["@gw"],["@gw"]]` {
 		t.Fatalf("native agent must only reach the gateway, got %s", got)
 	}
-	trusted := read(kiroTurn{trustAll: true, mcpTools: true})
+	if got := tools(read(kiroTurn{trustAll: true, mcpTools: true})); got != `[["@gw"],["@gw"]]` {
+		t.Fatalf("client tools must take precedence over trust_all_tools, got %s", got)
+	}
+	trusted := read(kiroTurn{trustAll: true})
 	if got := tools(trusted); got != `[["*"],["*"]]` {
 		t.Fatalf("trusted agent must get every tool, got %s", got)
 	}
