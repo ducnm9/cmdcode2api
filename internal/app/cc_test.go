@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1153,6 +1154,50 @@ func TestCCClientStickyAccountRoutingAndFailover(t *testing.T) {
 
 	if acct3.APIKey == acct1.APIKey {
 		t.Fatalf("expected failover away from %s, still got %s", acct1.Name, acct3.Name)
+	}
+}
+
+func TestCCClientRoutesNewConversationsByQuota(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	pool := poolWithKeys("key-heavy", "key-light")
+	usage := &UsageTracker{}
+	usage.SetQuota(accountID("key-heavy"), &QuotaSnapshot{Weekly: &QuotaWindow{Used: 39, Cap: 100}})
+	usage.SetQuota(accountID("key-light"), &QuotaSnapshot{Weekly: &QuotaWindow{Used: 0, Cap: 100}})
+	client := NewCCClientWithPool(pool, srv.URL)
+	client.Quota = NewQuotaService(client, pool, usage)
+
+	send := func(first string) *Account {
+		t.Helper()
+		resp, acct, err := client.Send(context.Background(), &ChatRequest{
+			Model:    "test-model",
+			Messages: []Message{{Role: "user", Content: TextContent(first)}},
+		})
+		if err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+		resp.Body.Close()
+		return acct
+	}
+	// Distinct conversations would hash to both accounts; by quota they all
+	// start on the lighter one.
+	for i := 0; i < 6; i++ {
+		if acct := send("conversation " + strconv.Itoa(i)); acct.APIKey != "key-light" {
+			t.Fatalf("conversation %d went to %s, want key-light", i, acct.APIKey)
+		}
+	}
+	// Once the light account becomes the heavier one, a conversation already
+	// running there stays put while new ones move.
+	usage.SetQuota(accountID("key-light"), &QuotaSnapshot{Weekly: &QuotaWindow{Used: 80, Cap: 100}})
+	if acct := send("conversation 0"); acct.APIKey != "key-light" {
+		t.Fatalf("pinned conversation moved to %s", acct.APIKey)
+	}
+	if acct := send("a new conversation"); acct.APIKey != "key-heavy" {
+		t.Fatalf("new conversation went to %s, want key-heavy", acct.APIKey)
 	}
 }
 

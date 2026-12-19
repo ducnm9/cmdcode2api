@@ -105,10 +105,13 @@ handleChatCompletions
   ├─ cc.Send(ctx, req)
   │    ├─ openAIToCC(req)                      # chuyển định dạng (mục 5)
   │    ├─ nếu EnabledCount()==0 → 503 no_accounts
-  │    └─ vòng lặp theo số account enabled:
-  │         ├─ acct = pool.Acquire()           # round-robin, bỏ disabled/cooldown
+  │    ├─ candidates = pool.AcquireOrder(sessionID, accountLoad)
+  │    │     # hội thoại đã gắn → account cũ trước; hội thoại mới → account
+  │    │     # dùng ít quota nhất trước; bỏ disabled/cooldown
+  │    └─ lặp qua candidates:
+  │         ├─ acct = candidates[i]
   │         ├─ doSend() POST /alpha/generate   # header CLI
-  │         ├─ ok   → acct.RecordSuccess(); return (resp, acct)
+  │         ├─ ok   → acct.RecordSuccess(); pool.Bind(sessionID, acct); return
   │         └─ lỗi  → acct.RecordFailure(err)
   │                   shouldFailover? → thử account kế / return
   │         (hết account cooldown → 429 kèm EarliestRateLimitWait)
@@ -158,7 +161,14 @@ dưới dạng chunk OpenAI (stream) hoặc gom thành `ChatResponse` (non-strea
 ## 6. Account pool & client keys (`accounts.go`, `clientkeys.go`)
 
 `AccountPool` giữ các `Account` (credential upstream Command Code):
-- `Acquire()` xoay vòng round-robin, bỏ account disabled hoặc đang cooldown.
+- `AcquireOrder(sessionID, load)` trả thứ tự account cho một request, bỏ account
+  disabled, cooldown, paused hoặc lỗi auth. Hội thoại đã có pin (`Bind` sau mỗi
+  request thành công, TTL 6 giờ, chỉ trong bộ nhớ) đi về account cũ trước để giữ
+  prompt cache. Hội thoại mới đi về account có `QuotaSnapshot.Load()` thấp nhất
+  (cửa sổ 5h/ngày/tuần hoặc ngân sách tháng đầy nhất); các account chênh dưới
+  10 điểm % xoay vòng round-robin. Trước đây account được chọn bằng hash của
+  session ID, nên một hội thoại dài dồn hết quota vào một account.
+- `Acquire()` xoay vòng round-robin thuần, chỉ còn dùng trong test.
 - Mỗi `Account` có trạng thái runtime: `Errors` (atomic), `lastError`,
   `rateLimitedUntil`, `authFailures` (ngưỡng `authErrorThreshold = 3` để đánh dấu
   nghi ngờ nhưng vẫn giữ enabled).

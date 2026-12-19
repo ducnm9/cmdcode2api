@@ -6,7 +6,7 @@
 
 - OpenAI-compatible `POST /v1/chat/completions` (streaming and non-streaming) and `GET /v1/models` (filtered by config exposure rules and the all-enabled-accounts plan intersection, with 15-minute ETag/`304` catalog refresh)
 - Web tool endpoints `POST /v1/web-search` and `POST /v1/web-fetch` bridged to Command Code with multi-account failover
-- Multiple Command Code accounts with round-robin rotation and automatic failover (`401`/`403`/`429`/5xx), including per-account 429 cooldown
+- Multiple Command Code accounts with quota-aware load balancing and automatic failover (`401`/`403`/`429`/5xx), including per-account 429 cooldown
 - Multiple local client API keys with per-key request and token accounting
 - Command Code quota dashboard: 5-hour / weekly / estimated monthly progress bars, credit balances, plan and billing period, refreshed in the background every 5 minutes; a collapsible per-account tracker estimates each boosted model's remaining USD allowance from the official per-model allowance table
 - Embedded single-file WebUI: usage dashboard, account/key management, model exposure editor, live settings, and log tail
@@ -168,7 +168,7 @@ New configs exclude `gpt-`, `claude-`, and `gemini-` by default. These prefixes 
 
 ## Multi-account rotation
 
-Every chat request is sent with the next enabled account in round-robin order. When an account fails with `401`, `403`, `429`, or a 5xx, the request is retried with the next account automatically:
+Each new conversation starts on the enabled account that has spent the least of its quota (the fullest of its 5-hour, daily and weekly windows and its monthly allowance, from the cached quota snapshot). Accounts within 10 percentage points of each other share new conversations round-robin. Later turns of the same conversation stay on the account that served it, keeping its prompt cache warm, for up to 6 hours after the last turn; the pin is kept in memory, so after a restart a conversation is placed again like a new one. When an account fails with `401`, `403`, `429`, or a 5xx, the request is retried with the next account automatically, and the conversation stays on the account that served it:
 
 - A `429` puts the account into cooldown for the upstream `Retry-After` duration (60 seconds by default); cooldown accounts are skipped until they recover. If every enabled account is cooling down, the client receives `429 rate_limit_error` with the earliest recovery time.
 - `pause_below_credits` parks an account while its remaining monthly credits are at or below that value (`0` disables it). The value is counted in plan credits, not USD — the same unit the quota bars show. Parked accounts are skipped and resume automatically once a quota refresh shows the balance recovered. If every enabled account is parked, the client receives `503 quota_paused`.
@@ -384,7 +384,7 @@ deepseek-ai/deepseek-v4-flash       ✗ wrong provider prefix
 
 **Sampling & tool choice:** `temperature` (in `[0, 2]`, including `0`) is forwarded to Command Code as `params.temperature` when provided, and omitted otherwise; out-of-range values return `400 invalid_request_error`. `tool_choice` supports `"auto"`, `"required"`, `"none"` (clears forwarded tools), and `{"type":"function","function":{"name":"..."}}` (narrows forwarded tools to the named function); unknown tools or unsupported values return `400 invalid_request_error`.
 
-**Session affinity & prompt caching:** Each conversation derives a stable RFC 4122 UUID sent in `x-session-id`, `CommandCode-Session-Id` and `threadId` so multi-turn requests stick to the same upstream cache affinity without colliding across unrelated conversations. Precedence: `X-Session-Id` header → `prompt_cache_key` body field → deterministic hash of `(model, system, first user message)`. With multiple upstream accounts configured, requests prefer the same account for the same session ID and automatically fail over to the next healthy account on rate limits or errors.
+**Session affinity & prompt caching:** Each conversation derives a stable RFC 4122 UUID sent in `x-session-id`, `CommandCode-Session-Id` and `threadId` so multi-turn requests stick to the same upstream cache affinity without colliding across unrelated conversations. Precedence: `X-Session-Id` header → `prompt_cache_key` body field → deterministic hash of `(model, system, first user message)`. With multiple upstream accounts configured, a new session ID starts on the least-used account and later requests with the same session ID stay on the account that served it (see [Multi-account rotation](#multi-account-rotation)), failing over to the next healthy account on rate limits or errors.
 
 **Images:** the gateway accepts several image shapes and converts them to Command Code image blocks:
 

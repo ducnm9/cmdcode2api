@@ -448,7 +448,7 @@ func TestAccountPoolSkipsDeadAuthAccounts(t *testing.T) {
 			t.Fatalf("Acquire()[%d] = %v, want key-b", i, got)
 		}
 	}
-	order := pool.AcquireOrder("sticky-session")
+	order := pool.AcquireOrder("sticky-session", nil)
 	if len(order) != 1 || order[0].APIKey != "key-b" {
 		t.Fatalf("AcquireOrder = %+v, want only key-b", order)
 	}
@@ -461,7 +461,7 @@ func TestAccountPoolSkipsDeadAuthAccounts(t *testing.T) {
 	if got := pool.Acquire(); got != nil {
 		t.Fatalf("Acquire() = %v, want nil when all accounts have auth errors", got)
 	}
-	if order := pool.AcquireOrder("sticky-session"); len(order) != 0 {
+	if order := pool.AcquireOrder("sticky-session", nil); len(order) != 0 {
 		t.Fatalf("AcquireOrder = %+v, want empty", order)
 	}
 }
@@ -528,5 +528,104 @@ func TestRecordFailureParsesRetryAfterHTTPDate(t *testing.T) {
 	b.mu.Unlock()
 	if bDiff := time.Until(bUntil); bDiff < defaultRateLimitCooldown-5*time.Second {
 		t.Fatalf("past HTTP-date cooldown = %v, want ~%v", bDiff, defaultRateLimitCooldown)
+	}
+}
+
+func TestAcquireOrderPrefersLightestAccountForNewSessions(t *testing.T) {
+	pool := poolWithKeys("key-a", "key-b")
+	heavy, light := pool.Get(accountID("key-a")), pool.Get(accountID("key-b"))
+	load := func(a *Account) float64 {
+		if a == heavy {
+			return 0.39
+		}
+		return 0
+	}
+	// Every new conversation lands on the lighter account, whatever the
+	// round-robin cursor says, and the heavy one stays as failover.
+	for i := 0; i < 4; i++ {
+		order := pool.AcquireOrder(fmt.Sprintf("new-%d", i), load)
+		if len(order) != 2 || order[0] != light || order[1] != heavy {
+			t.Fatalf("AcquireOrder[%d] = %v, want [light heavy]", i, order)
+		}
+	}
+}
+
+func TestAcquireOrderRotatesNearEqualLoads(t *testing.T) {
+	pool := poolWithKeys("key-a", "key-b")
+	load := func(a *Account) float64 {
+		if a.APIKey == "key-a" {
+			return 0.31
+		}
+		return 0.35 // same loadBucket as 0.31
+	}
+	seen := map[string]int{}
+	for i := 0; i < 4; i++ {
+		seen[pool.AcquireOrder(fmt.Sprintf("s-%d", i), load)[0].APIKey]++
+	}
+	if seen["key-a"] != 2 || seen["key-b"] != 2 {
+		t.Fatalf("first picks = %v, want an even split", seen)
+	}
+}
+
+func TestAcquireOrderKeepsBoundSessionOnItsAccount(t *testing.T) {
+	pool := poolWithKeys("key-a", "key-b")
+	heavy, light := pool.Get(accountID("key-a")), pool.Get(accountID("key-b"))
+	load := func(a *Account) float64 {
+		if a == heavy {
+			return 0.9
+		}
+		return 0
+	}
+	pool.Bind("conv", heavy)
+	for i := 0; i < 3; i++ {
+		if order := pool.AcquireOrder("conv", load); order[0] != heavy || order[1] != light {
+			t.Fatalf("AcquireOrder = %v, want the pinned account first", order)
+		}
+	}
+	// An unavailable pinned account falls back to load order.
+	heavy.RecordFailure(&upstreamAPIError{Status: http.StatusTooManyRequests})
+	if order := pool.AcquireOrder("conv", load); len(order) != 1 || order[0] != light {
+		t.Fatalf("AcquireOrder = %v, want only the light account", order)
+	}
+	// An expired pin no longer applies.
+	pool.Bind("old", light)
+	pool.pinMu.Lock()
+	pool.pins["old"] = sessionPin{accountID: light.ID, seen: time.Now().Add(-sessionAffinityTTL - time.Minute)}
+	pool.pinMu.Unlock()
+	if got := pool.pinnedAccount("old", time.Now()); got != "" {
+		t.Fatalf("pinnedAccount = %q, want expired", got)
+	}
+}
+
+func TestBindPrunesPins(t *testing.T) {
+	pool := poolWithKeys("key-a")
+	acct := pool.Get(accountID("key-a"))
+	for i := 0; i < sessionAffinityMax+10; i++ {
+		pool.Bind(fmt.Sprintf("s-%d", i), acct)
+	}
+	pool.pinMu.Lock()
+	n := len(pool.pins)
+	pool.pinMu.Unlock()
+	if n > sessionAffinityMax {
+		t.Fatalf("pins = %d, want at most %d", n, sessionAffinityMax)
+	}
+}
+
+func TestQuotaSnapshotLoad(t *testing.T) {
+	f := func(v float64) *float64 { return &v }
+	cases := []struct {
+		name string
+		snap *QuotaSnapshot
+		want float64
+	}{
+		{"nil", nil, 0},
+		{"weekly", &QuotaSnapshot{FiveHour: &QuotaWindow{Used: 0, Cap: 10}, Weekly: &QuotaWindow{Used: 39, Cap: 100}}, 0.39},
+		{"exceeded", &QuotaSnapshot{FiveHour: &QuotaWindow{Exceeded: true}}, 1},
+		{"monthly", &QuotaSnapshot{MonthlyCredits: f(7.5), Plan: &QuotaPlan{MonthlyCredits: f(10)}}, 0.25},
+	}
+	for _, tc := range cases {
+		if got := tc.snap.Load(); got < tc.want-1e-9 || got > tc.want+1e-9 {
+			t.Errorf("%s: Load = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

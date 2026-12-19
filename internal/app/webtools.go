@@ -157,7 +157,7 @@ func (c *CCClient) sendWebTool(ctx context.Context, path string, body []byte) ([
 		sessionID = ""
 	}
 	var lastErr error
-	for _, acct := range pool.AcquireOrder("") {
+	for _, acct := range pool.AcquireOrder("", nil) {
 		respBody, err := c.doWebToolPost(ctx, path, body, acct.APIKey, c.effectiveZDR(ctx, acct), sessionID)
 		if err == nil {
 			acct.RecordSuccess()

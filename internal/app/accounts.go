@@ -2,11 +2,11 @@ package app
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -264,6 +264,9 @@ type AccountPool struct {
 	mu       sync.RWMutex
 	accounts []*Account
 	cursor   atomic.Uint64
+
+	pinMu sync.Mutex
+	pins  map[string]sessionPin // sessionID -> serving account; see Bind
 }
 
 func NewAccountPool(list []AccountConfig) *AccountPool {
@@ -303,28 +306,40 @@ func (p *AccountPool) Acquire() *Account {
 	return nil
 }
 
+// Session affinity keeps every turn of a conversation on the account that
+// served it, so the account-scoped upstream prompt cache stays warm. Pins live
+// in memory only: after a restart a conversation is placed again like a new
+// one, which costs at most one cold cache.
+const (
+	sessionAffinityTTL = 6 * time.Hour
+	sessionAffinityMax = 20000
+	// loadBucket groups accounts whose quota use differs by less than this
+	// fraction, so near-equal accounts share new conversations round-robin
+	// instead of the marginally lighter one taking all of them until the
+	// next quota refresh.
+	loadBucket = 0.10
+)
+
+type sessionPin struct {
+	accountID string
+	seen      time.Time
+}
+
 // AcquireOrder returns all currently eligible accounts ordered for one request.
-// When sessionID is non-empty, the starting account is chosen deterministically
-// from sessionID so every turn of a conversation sticks to the same upstream
-// account (preserving account-scoped prompt caches), while subsequent entries
-// provide automatic failover order if the preferred account fails or is rate
-// limited. When sessionID is empty, the starting index advances round-robin.
-func (p *AccountPool) AcquireOrder(sessionID string) []*Account {
+// A session pinned by Bind starts on its pinned account while that account is
+// eligible. Otherwise (a new conversation, or its account is unavailable) the
+// accounts are ordered by load, the fraction of quota already spent, lightest
+// first, with equal loads rotating round-robin; a nil load orders purely
+// round-robin. The remaining entries are the failover order.
+func (p *AccountPool) AcquireOrder(sessionID string, load func(*Account) float64) []*Account {
 	now := time.Now()
 	p.mu.RLock()
-	defer p.mu.RUnlock()
-
 	n := len(p.accounts)
 	if n == 0 {
+		p.mu.RUnlock()
 		return nil
 	}
-	var start int
-	if sessionID != "" {
-		sum := sha256.Sum256([]byte(sessionID))
-		start = int(binary.BigEndian.Uint64(sum[:8]) % uint64(n))
-	} else {
-		start = int((p.cursor.Add(1) - 1) % uint64(n))
-	}
+	start := int((p.cursor.Add(1) - 1) % uint64(n))
 	out := make([]*Account, 0, n)
 	for i := 0; i < n; i++ {
 		a := p.accounts[(start+i)%n]
@@ -333,7 +348,81 @@ func (p *AccountPool) AcquireOrder(sessionID string) []*Account {
 		}
 		out = append(out, a)
 	}
+	p.mu.RUnlock()
+
+	if load != nil && len(out) > 1 {
+		buckets := make(map[*Account]int, len(out))
+		for _, a := range out {
+			buckets[a] = int(load(a) / loadBucket)
+		}
+		sort.SliceStable(out, func(i, j int) bool { return buckets[out[i]] < buckets[out[j]] })
+	}
+	if pinned := p.pinnedAccount(sessionID, now); pinned != "" {
+		for i, a := range out {
+			if a.ID == pinned {
+				copy(out[1:i+1], out[:i])
+				out[0] = a
+				break
+			}
+		}
+	}
 	return out
+}
+
+func (p *AccountPool) pinnedAccount(sessionID string, now time.Time) string {
+	if sessionID == "" {
+		return ""
+	}
+	p.pinMu.Lock()
+	defer p.pinMu.Unlock()
+	pin, ok := p.pins[sessionID]
+	if !ok || now.Sub(pin.seen) > sessionAffinityTTL {
+		return ""
+	}
+	return pin.accountID
+}
+
+// Bind pins sessionID to the account that just served it. Called after every
+// successful request, so it also refreshes the pin's TTL and moves the pin
+// when failover served the conversation from another account.
+func (p *AccountPool) Bind(sessionID string, acct *Account) {
+	if sessionID == "" || acct == nil {
+		return
+	}
+	now := time.Now()
+	p.pinMu.Lock()
+	defer p.pinMu.Unlock()
+	if p.pins == nil {
+		p.pins = make(map[string]sessionPin)
+	}
+	if _, ok := p.pins[sessionID]; !ok && len(p.pins) >= sessionAffinityMax {
+		p.prunePinsLocked(now)
+	}
+	p.pins[sessionID] = sessionPin{accountID: acct.ID, seen: now}
+}
+
+// prunePinsLocked drops expired pins, and the oldest half if that is not
+// enough, so the table stays bounded under many short conversations.
+func (p *AccountPool) prunePinsLocked(now time.Time) {
+	for id, pin := range p.pins {
+		if now.Sub(pin.seen) > sessionAffinityTTL {
+			delete(p.pins, id)
+		}
+	}
+	if len(p.pins) < sessionAffinityMax {
+		return
+	}
+	seen := make([]time.Time, 0, len(p.pins))
+	for _, pin := range p.pins {
+		seen = append(seen, pin.seen)
+	}
+	sort.Slice(seen, func(i, j int) bool { return seen[i].Before(seen[j]) })
+	cutoff := seen[len(seen)/2]
+	for id, pin := range p.pins {
+		if !pin.seen.After(cutoff) {
+			delete(p.pins, id)
+		}
+	}
 }
 
 func (p *AccountPool) Len() int {

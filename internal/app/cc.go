@@ -293,7 +293,7 @@ func (c *CCClient) Send(ctx context.Context, req *ChatRequest) (*http.Response, 
 		}
 	}
 
-	candidates := pool.AcquireOrder(sessionID)
+	candidates := pool.AcquireOrder(sessionID, c.accountLoad)
 	modelInfo, hasModel := lookupModelInfo(ccReq.Params.Model)
 	if len(candidates) > 0 && hasModel && modelInfo.ZDR != nil && !*modelInfo.ZDR {
 		zdrAllowed := make([]*Account, 0, len(candidates))
@@ -326,6 +326,7 @@ func (c *CCClient) Send(ctx context.Context, req *ChatRequest) (*http.Response, 
 		resp, err := c.doSend(ctx, body, acct.APIKey, c.effectiveZDR(ctx, acct), upstreamSessionID)
 		if err == nil {
 			acct.RecordSuccess()
+			pool.Bind(sessionID, acct)
 			return resp, acct, nil
 		}
 		// An unknown model is the caller's mistake, not the account's: every
@@ -586,6 +587,15 @@ const (
 	ccProjectSlug   = "workspace"
 	ccTasteLearning = "false"
 )
+
+// accountLoad is the routing load of acct: the share of its quota already
+// spent, per the cached snapshot. New conversations go to the lightest account.
+func (c *CCClient) accountLoad(acct *Account) float64 {
+	if c.Quota == nil {
+		return 0
+	}
+	return c.Quota.Get(acct.ID).Load()
+}
 
 // deriveSessionID returns a stable per-conversation UUID for x-session-id and
 // body.threadId so multi-turn turns stick to the same cache/routing affinity

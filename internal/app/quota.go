@@ -124,6 +124,34 @@ func (q *QuotaSnapshot) TotalRemainingCredits() *float64 {
 	return &total
 }
 
+// Load estimates how much of the account's quota is spent, from 0 to 1: the
+// tightest of the rolling windows and the monthly allowance, since whichever
+// runs out first blocks the account. Unknown data counts as 0, so an account
+// whose quota has not been fetched yet is not starved of traffic.
+func (q *QuotaSnapshot) Load() float64 {
+	if q == nil {
+		return 0
+	}
+	var load float64
+	for _, w := range []*QuotaWindow{q.FiveHour, q.Daily, q.Weekly} {
+		if w == nil {
+			continue
+		}
+		if w.Exceeded {
+			return 1
+		}
+		if w.Cap > 0 {
+			load = max(load, w.Used/w.Cap)
+		}
+	}
+	if q.Plan != nil && q.Plan.MonthlyCredits != nil && q.MonthlyCredits != nil {
+		if allowance, remaining := *q.Plan.MonthlyCredits, *q.MonthlyCredits; allowance > 0 {
+			load = max(load, 1-remaining/allowance)
+		}
+	}
+	return min(max(load, 0), 1)
+}
+
 // ====== plan mapping ======
 
 // planSpec is the fallback plan metadata used when the upstream balance or
