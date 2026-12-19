@@ -88,10 +88,11 @@ type kiroNativeTurn struct {
 	events chan kiroNativeEvent
 
 	// Guarded by hub.mu.
-	pending  *kiroPendingCall
-	expiry   *time.Timer
-	parkedAt time.Time
-	closed   bool
+	agentFile string // the turn's agent, removed only when the turn ends
+	pending   *kiroPendingCall
+	expiry    *time.Timer
+	parkedAt  time.Time
+	closed    bool
 }
 
 // kiroNativeHub owns the loopback MCP listener and the live turns.
@@ -192,10 +193,14 @@ func (h *kiroNativeHub) begin(ctx context.Context, turn kiroTurn, tools []CCTool
 		"url":     h.baseURL + token,
 		"headers": []any{},
 	}}
+	// The file must outlive the session: kiro-cli re-reads the agent when
+	// the gw MCP server connects, after session/new, and if it is gone the
+	// session silently falls back to Kiro's default agent and its built-in
+	// tools (measured on kiro-cli 3.11). end removes it.
+	h.mu.Lock()
+	t.agentFile = agentFile
+	h.mu.Unlock()
 	sess, err := p.startSession(ctx, tctx, agentName, mcp)
-	// kiro-cli has read the agent by now (it loads agents at startup), so
-	// the file can go at once rather than when the turn ends.
-	removeKiroAgent(agentFile)
 	if err != nil {
 		h.end(t)
 		return nil, timing, err
@@ -369,11 +374,14 @@ func (h *kiroNativeHub) end(t *kiroNativeTurn) {
 	if t.expiry != nil {
 		t.expiry.Stop()
 	}
-	sess := t.sess
+	sess, agentFile := t.sess, t.agentFile
 	h.mu.Unlock()
 	t.cancel()
 	if sess != nil {
 		sess.close()
+	}
+	if agentFile != "" {
+		removeKiroAgent(agentFile)
 	}
 }
 

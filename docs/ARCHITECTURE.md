@@ -308,6 +308,11 @@ cục bộ. Mỗi flow thành công **append** một account; key trùng là no-
     bỏ qua). `acpConn.allowGatewayTools` chỉ bật cho session native, và chỉ
     duyệt `allow_once` khi title là `@gw/...` và `serverName` là `gw`. Mọi
     permission khác vẫn bị từ chối.
+  - File agent của lượt native chỉ bị xóa khi lượt kết thúc
+    (`kiroNativeHub.end`), không xóa ngay sau `session/new`. Đo trên kiro-cli
+    3.11: MCP `gw` kết nối bất đồng bộ sau `session/new`, lúc đó kiro-cli đọc
+    lại agent; file đã mất thì session âm thầm rơi về agent mặc định `vibe`
+    (có shell, đọc file...) dù `set_config_option` đã báo đổi mode thành công.
 - `trust_all_tools` (`KIRO_TRUST_ALL_TOOLS=true`, mặc định tắt) đảo ngược cơ
   chế khóa trên, tương đương `kiro-cli --trust-all-tools`. `writeAgent` ghi
   agent với `tools`/`allowedTools` = `["*"]` (gồm tool có sẵn như shell, file,

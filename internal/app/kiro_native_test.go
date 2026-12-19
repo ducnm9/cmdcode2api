@@ -57,6 +57,15 @@ func TestKiroNativeToolRoundTrip(t *testing.T) {
 	if p.native.parkedCount() != 1 {
 		t.Fatalf("turn must be parked while the client runs the tool")
 	}
+	// kiro-cli re-reads the agent when the gw MCP server connects; a file
+	// removed early drops the session back to Kiro's default agent.
+	agentFiles := func() int {
+		m, _ := filepath.Glob(filepath.Join(p.home, ".kiro", "agents", kiroAgentPrefix+"*.json"))
+		return len(m)
+	}
+	if agentFiles() != 1 {
+		t.Fatalf("the agent file must live as long as the turn, got %d files", agentFiles())
+	}
 
 	rec = postChat(h, `{"model":"kiro/auto",`+kiroWeatherTools+`,"messages":[`+kiroNativeFirst+`,`+kiroNativeToolResult(call.ID, "31C sunny")+`]}`)
 	second := decodeChat(t, rec.Body.Bytes())
@@ -69,6 +78,9 @@ func TestKiroNativeToolRoundTrip(t *testing.T) {
 	}
 	if p.native.parkedCount() != 0 {
 		t.Fatalf("finished turn left parked")
+	}
+	if agentFiles() != 0 {
+		t.Fatalf("the agent file must be removed when the turn ends")
 	}
 }
 
