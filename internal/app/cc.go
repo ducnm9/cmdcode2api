@@ -472,14 +472,24 @@ func setCCHeaders(h http.Header, apiKey string) {
 // setCCGenerateHeaders applies the full generation headers matching official
 // command-code's buildCommandAuthHeaders, including the per-conversation
 // x-session-id for sticky routing and prompt caching.
+//
+// CommandCode-Session-Id carries the same value because Command Code made it
+// mandatory on its Provider API from 2026-12-23 (400 session_id_required
+// without it). /v1/generate is not covered by that rule today, but sending the
+// documented header keeps us working if the requirement is extended to it.
 func setCCGenerateHeaders(h http.Header, apiKey, sessionID string) {
 	setCCHeaders(h, apiKey)
 	h.Set("x-project-slug", ccProjectSlug)
 	h.Set("x-taste-learning", ccTasteLearning)
 	if sessionID != "" {
 		h.Set("x-session-id", sessionID)
+		h.Set(ccSessionIDHeader, sessionID)
 	}
 }
+
+// ccSessionIDHeader is the session header documented for Command Code's
+// Provider API.
+const ccSessionIDHeader = "CommandCode-Session-Id"
 
 func (c *CCClient) doSend(ctx context.Context, body []byte, apiKey, zdr, sessionID string) (*http.Response, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.BaseURLValue()+"/v1/generate", bytes.NewReader(body))

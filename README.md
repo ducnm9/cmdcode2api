@@ -157,7 +157,7 @@ Fields:
 - `api_keys` — local bearer keys that clients use to call this gateway. Requests and token usage are tracked per key. Manage them in the WebUI; changes apply immediately and persist here.
 - `admin_password` — password for the WebUI admin API. Generated on first start when empty and printed once.
 - `webui` — set to `false` to disable serving the embedded WebUI and admin API entirely.
-- `disable_session_identity` — when `true`, upstream requests omit `X-Session-Id` and the body `threadId` (generation and web-tool calls). Defaults to `false`. Per issue #21 reports and maintainer testing, disabling it may improve TPS on some routes, but may make requests easier to identify; cache hits are then decided by the upstream.
+- `disable_session_identity` — when `true`, upstream requests omit `X-Session-Id`, `CommandCode-Session-Id` and the body `threadId` (generation and web-tool calls). Defaults to `false`. Per issue #21 reports and maintainer testing, disabling it may improve TPS on some routes, but may make requests easier to identify; cache hits are then decided by the upstream.
 - `commandcode.accounts` — list of Command Code credentials. Requests rotate across enabled accounts (see below). The legacy single-key field `commandcode.api_key` is still accepted and migrated to a one-entry list on load.
 - `commandcode.base_url` — Command Code API base URL.
 - `host` — HTTP listen host. Defaults to `localhost`; use `0.0.0.0` to listen on all interfaces.
@@ -384,7 +384,7 @@ deepseek-ai/deepseek-v4-flash       ✗ wrong provider prefix
 
 **Sampling & tool choice:** `temperature` (in `[0, 2]`, including `0`) is forwarded to Command Code as `params.temperature` when provided, and omitted otherwise; out-of-range values return `400 invalid_request_error`. `tool_choice` supports `"auto"`, `"required"`, `"none"` (clears forwarded tools), and `{"type":"function","function":{"name":"..."}}` (narrows forwarded tools to the named function); unknown tools or unsupported values return `400 invalid_request_error`.
 
-**Session affinity & prompt caching:** Each conversation derives a stable RFC 4122 UUID sent in `x-session-id` and `threadId` so multi-turn requests stick to the same upstream cache affinity without colliding across unrelated conversations. Precedence: `X-Session-Id` header → `prompt_cache_key` body field → deterministic hash of `(model, system, first user message)`. With multiple upstream accounts configured, requests prefer the same account for the same session ID and automatically fail over to the next healthy account on rate limits or errors.
+**Session affinity & prompt caching:** Each conversation derives a stable RFC 4122 UUID sent in `x-session-id`, `CommandCode-Session-Id` and `threadId` so multi-turn requests stick to the same upstream cache affinity without colliding across unrelated conversations. Precedence: `X-Session-Id` header → `prompt_cache_key` body field → deterministic hash of `(model, system, first user message)`. With multiple upstream accounts configured, requests prefer the same account for the same session ID and automatically fail over to the next healthy account on rate limits or errors.
 
 **Images:** the gateway accepts several image shapes and converts them to Command Code image blocks:
 

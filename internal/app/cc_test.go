@@ -543,12 +543,15 @@ func TestUpstreamClientIdentityHeaders(t *testing.T) {
 	if threadID, _ := gotBody["threadId"].(string); threadID != sid {
 		t.Errorf("body.threadId = %q, want %q (matching x-session-id)", threadID, sid)
 	}
+	if v := got.Get(ccSessionIDHeader); v != sid {
+		t.Errorf("%s = %q, want %q (matching x-session-id)", ccSessionIDHeader, v, sid)
+	}
 
 	// Non-generate API headers (setCCHeaders) must omit session/project/taste headers,
 	// matching official command-code's buildCommandApiHeaders.
 	apiHeaders := make(http.Header)
 	setCCHeaders(apiHeaders, "cc-key")
-	for _, omitted := range []string{"x-session-id", "x-project-slug", "x-taste-learning"} {
+	for _, omitted := range []string{"x-session-id", ccSessionIDHeader, "x-project-slug", "x-taste-learning"} {
 		if v := apiHeaders.Get(omitted); v != "" {
 			t.Errorf("setCCHeaders should not set %s, got %q", omitted, v)
 		}
@@ -682,6 +685,9 @@ func TestCCClientSendOmitsSessionIdentityWhenDisabled(t *testing.T) {
 
 	if sid := got.Get("x-session-id"); sid != "" {
 		t.Errorf("x-session-id = %q, want omitted", sid)
+	}
+	if sid := got.Get(ccSessionIDHeader); sid != "" {
+		t.Errorf("%s = %q, want omitted", ccSessionIDHeader, sid)
 	}
 	if _, ok := gotBody["threadId"]; ok {
 		t.Errorf("body.threadId = %v, want omitted", gotBody["threadId"])
