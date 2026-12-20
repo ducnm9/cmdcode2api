@@ -25,6 +25,8 @@ services:
       - KIRO_ENABLED=${KIRO_ENABLED:-}
       # From the KIRO_TRUST_ALL_TOOLS repository variable; see docs/DEPLOY.md.
       - KIRO_TRUST_ALL_TOOLS=${KIRO_TRUST_ALL_TOOLS:-}
+      # From the KIRO_TIMEOUT_SECONDS repository variable; empty = default.
+      - KIRO_TIMEOUT_SECONDS=${KIRO_TIMEOUT_SECONDS:-}
     # --host 0.0.0.0 is already the image default; serving on :11434.
     # WebUI: http://<host>:11434/webui (admin password printed in logs on
     # first start when ./data is empty).

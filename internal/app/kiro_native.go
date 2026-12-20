@@ -608,8 +608,10 @@ func (p *KiroProvider) RunNative(ctx context.Context, msgs []Message, turn kiroT
 	queue := time.Since(began)
 	p.stats.active.Add(1)
 	defer p.stats.active.Add(-1)
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
+	defer func() { err = p.timeoutError(err, parent, ctx) }()
 
 	var timing kiroTiming
 	t := p.native.resume(msgs)

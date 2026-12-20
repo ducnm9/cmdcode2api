@@ -186,7 +186,7 @@ kiro:
   models: [auto, claude-sonnet-4.6]   # kiro-cli chat --list-models; default [auto]
   # binary: kiro-cli                  # path to kiro-cli, default from PATH
   # max_concurrent: 4                 # simultaneous kiro-cli processes
-  # timeout_seconds: 300              # per request
+  # timeout_seconds: 1800             # per request, default 1800; also $KIRO_TIMEOUT_SECONDS
   # work_dir: /tmp                    # parent of per-request scratch dirs
   # home_dir: /tmp/cmdcode2api-kiro-home  # private HOME for kiro-cli (~420 MB); default $KIRO_HOME_DIR
   # prewarm: 1                        # kiro-cli sessions started ahead of requests; 0 turns the pool off
@@ -194,7 +194,7 @@ kiro:
   # trust_all_tools: false            # give Kiro its built-in tools, every permission approved (see below)
 ```
 
-`KIRO_ENABLED=true` in the environment also enables it without touching `config.yaml` (the environment can enable but never disable). Authenticate `kiro-cli` with the `KIRO_API_KEY` environment variable. `kiro-cli login` does not work here, because `kiro-cli` runs with the gateway's own private `HOME` (see below). The Docker image ships `kiro-cli` (pinned by the `KIRO_CLI_VERSION` build arg; `--build-arg INSTALL_KIRO_CLI=false` leaves it out), so a container only needs the key:
+`KIRO_ENABLED=true` in the environment also enables it without touching `config.yaml` (the environment can enable but never disable). `KIRO_TIMEOUT_SECONDS` sets `timeout_seconds` when `config.yaml` leaves it unset. A request that runs past the limit ends with a `kiro_timeout` error (HTTP 504, or an SSE error event once streaming has started) instead of a generic `kiro_stream_error`. Kiro responses get their own write deadline (the limit plus 5 minutes), so the server's 600-second `WriteTimeout` does not cut a longer Kiro request first. Authenticate `kiro-cli` with the `KIRO_API_KEY` environment variable. `kiro-cli login` does not work here, because `kiro-cli` runs with the gateway's own private `HOME` (see below). The Docker image ships `kiro-cli` (pinned by the `KIRO_CLI_VERSION` build arg; `--build-arg INSTALL_KIRO_CLI=false` leaves it out), so a container only needs the key:
 
 ```bash
 docker run -d -p 11434:11434 -v cmdcode2api-data:/data -e KIRO_API_KEY cmdcode2api

@@ -77,6 +77,12 @@ true` trong `config.yaml`. Lưu ý: lệnh chạy **bên trong container trên V
 với quyền của gateway, và ai có client key cũng dùng được. Chỉ bật khi client
 là người tin cậy. Log khởi động có dòng `[WARN] kiro trust_all_tools is on`.
 
+Mỗi request Kiro bị giới hạn 30 phút theo mặc định. Muốn đổi thì tạo
+repository variable `KIRO_TIMEOUT_SECONDS` (số giây, ví dụ `3600`) rồi deploy
+lại; job deploy ghi nó vào `.env`. `kiro.timeout_seconds` trong `config.yaml`
+vẫn được ưu tiên. Request quá giờ trả lỗi `kiro_timeout` thay vì
+`kiro stream error` chung chung.
+
 Vì GHCR package để **private**, VPS phải `docker login ghcr.io` trước khi pull —
 đó là lý do cần `GHCR_USERNAME` + `GHCR_TOKEN`. Token chỉ cần quyền đọc package.
 

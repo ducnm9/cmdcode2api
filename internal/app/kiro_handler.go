@@ -79,6 +79,13 @@ func handleKiroChat(w http.ResponseWriter, r *http.Request, kiro *KiroProvider, 
 		return
 	}
 
+	// The server's WriteTimeout (600s) would cut the connection silently
+	// before a longer Kiro limit fires. Give this response the Kiro limit
+	// plus room for queueing and the final chunk, so a slow turn ends with
+	// the gateway's own kiro_timeout error instead. A writer that cannot
+	// extend its deadline keeps the server default.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(kiro.timeout + kiroWriteDeadlineSlack))
+
 	// Kiro reports credits, not tokens, so only the request count is real;
 	// credits are logged per turn instead.
 	defer usage.Record(0, 0, 0, 0)
@@ -167,6 +174,12 @@ func kiroStream(w http.ResponseWriter, r *http.Request, run kiroRunFunc, tools *
 			return res
 		}
 		log.Printf("%s stream failed: %v", colorize("[KIRO]", ansiRed), err)
+		var upstreamErr *upstreamAPIError
+		if errors.As(err, &upstreamErr) {
+			// Gateway-written messages (timeouts, quota) are safe to show.
+			writeSSEError(w, flusher, upstreamErr.Code, upstreamErr.Message)
+			return res
+		}
 		writeSSEError(w, flusher, "kiro_stream_error", "kiro stream error")
 		return res
 	}

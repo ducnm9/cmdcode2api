@@ -158,6 +158,10 @@ func TestKiroHelperProcess(t *testing.T) {
 				}
 				update("agent_message_chunk", "Checking. <tool_")
 				update("agent_message_chunk", "calls>\n[{\"name\":\"get_weather\",\"arguments\":{\"city\": \"Hanoi\"}}]\n</tool_calls>")
+			case "hang":
+				// Stream once, then stall past the gateway's time limit.
+				update("agent_message_chunk", "partial ")
+				time.Sleep(time.Minute)
 			case "badtool":
 				update("agent_message_chunk", "<tool_calls>not json</tool_calls>")
 			case "native", "native2":
@@ -459,6 +463,49 @@ func TestKiroConfigWithEnv(t *testing.T) {
 	}
 	if kiroConfigWithEnv(KiroConfig{}, env("")).TrustAllTools {
 		t.Fatal("trust_all_tools must default to off")
+	}
+	timeout := func(v string) func(string) string {
+		return func(k string) string {
+			if k == "KIRO_TIMEOUT_SECONDS" {
+				return v
+			}
+			return ""
+		}
+	}
+	for v, want := range map[string]int{"1800": 1800, " 60 ": 60, "": 0, "0": 0, "-5": 0, "abc": 0} {
+		if got := kiroConfigWithEnv(KiroConfig{}, timeout(v)).TimeoutSeconds; got != want {
+			t.Fatalf("KIRO_TIMEOUT_SECONDS=%q timeout=%d want %d", v, got, want)
+		}
+	}
+	if got := kiroConfigWithEnv(KiroConfig{TimeoutSeconds: 120}, timeout("1800")).TimeoutSeconds; got != 120 {
+		t.Fatalf("config timeout_seconds must win over the env, got %d", got)
+	}
+	if p := NewKiroProvider(KiroConfig{Enabled: true}); p.timeout != kiroDefaultTimeout {
+		t.Fatalf("default timeout = %s, want %s", p.timeout, kiroDefaultTimeout)
+	}
+}
+
+func TestKiroStreamTimeoutIsReported(t *testing.T) {
+	p, h, _ := kiroTestServer(t, "hang")
+	p.timeout = 2 * time.Second
+	rec := postChat(h, `{"model":"kiro/auto","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	body := rec.Body.String()
+	for _, want := range []string{`"content":"partial "`, `"code":"kiro_timeout"`, "time limit of 2s"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in stream:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "kiro_stream_error") {
+		t.Fatalf("timeout reported as a generic stream error:\n%s", body)
+	}
+}
+
+func TestKiroNonStreamTimeoutIsReported(t *testing.T) {
+	p, h, _ := kiroTestServer(t, "hang")
+	p.timeout = 2 * time.Second
+	rec := postChat(h, `{"model":"kiro/auto","messages":[{"role":"user","content":"hi"}]}`)
+	if rec.Code != http.StatusGatewayTimeout || !strings.Contains(rec.Body.String(), `"code":"kiro_timeout"`) {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
 	}
 }
 

@@ -71,7 +71,11 @@ corsMiddleware → loggingMiddleware → securityHeaders → authMiddleware → 
 
 Admin có lớp auth riêng (`adminAuth`) dùng `admin_password`, rate-limit theo IP.
 
-Server timeouts: Read 30s, **Write 600s** (cho streaming), Idle 120s. Graceful
+Server timeouts: Read 30s, **Write 600s** (cho streaming), Idle 120s. Riêng
+request Kiro tự đặt write deadline = giới hạn Kiro (`kiro.timeout_seconds` /
+`KIRO_TIMEOUT_SECONDS`, mặc định 30 phút) + 5 phút qua `http.ResponseController`,
+để quá giờ thì trả lỗi `kiro_timeout` (`KiroProvider.timeoutError`) thay vì bị
+server cắt kết nối im lặng. Graceful
 shutdown qua SIGINT/SIGTERM (timeout 15s). Vòng lặp quota chạy nền, dừng theo
 context khi shutdown. Catalog model cũng được làm mới nền mỗi 15 phút
 (`startCatalogRefreshLoop` trong `app.go`, dùng tài khoản bật đầu tiên, gửi

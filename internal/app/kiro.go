@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,7 +55,13 @@ const (
 	kiroModelPrefix       = "kiro/"
 	kiroDefaultBinary     = "kiro-cli"
 	kiroDefaultConcurrent = 4
-	kiroDefaultTimeout    = 5 * time.Minute
+	// kiroDefaultTimeout bounds one HTTP request's share of a turn. It is
+	// generous because a single request can read many files or write a large
+	// one, and a cut-off stream can only end in a generic SSE error.
+	kiroDefaultTimeout = 30 * time.Minute
+	// kiroWriteDeadlineSlack is added to the Kiro limit for the response's
+	// write deadline: time spent queued for a slot is not under the limit.
+	kiroWriteDeadlineSlack = 5 * time.Minute
 	// ACP lines carry whole MCP tool catalogs and steering documents, so they
 	// are far larger than SSE lines; cap them to bound memory, not to parse.
 	maxACPLineBytes = 64 * 1024 * 1024
@@ -81,7 +88,9 @@ type KiroConfig struct {
 	Models []string `yaml:"models,omitempty"`
 	// MaxConcurrent caps simultaneous kiro-cli processes; each one is a full
 	// agent runtime, so unbounded fan-out would exhaust the container.
-	MaxConcurrent  int `yaml:"max_concurrent,omitempty"`
+	MaxConcurrent int `yaml:"max_concurrent,omitempty"`
+	// TimeoutSeconds caps one request; 0 means $KIRO_TIMEOUT_SECONDS, then
+	// kiroDefaultTimeout.
 	TimeoutSeconds int `yaml:"timeout_seconds,omitempty"`
 	// WorkDir is where per-request scratch directories are created; empty
 	// means the OS temp dir.
@@ -281,6 +290,22 @@ func (t kiroTiming) String() string {
 		t.warm, ms(t.queue), ms(t.start), ms(t.session), ms(t.ttft), ms(t.total))
 }
 
+// timeoutError replaces whatever error a run ended with when the real cause
+// was the gateway's own time limit, so the client and the logs say so instead
+// of reporting a generic stream failure or a killed process. A client that
+// disconnected (parent done) keeps its original error.
+func (p *KiroProvider) timeoutError(err error, parent, ctx context.Context) error {
+	if err == nil || parent.Err() != nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return err
+	}
+	return &upstreamAPIError{
+		Status:  http.StatusGatewayTimeout,
+		Type:    "server_error",
+		Code:    "kiro_timeout",
+		Message: fmt.Sprintf("Kiro request exceeded the gateway time limit of %s (kiro.timeout_seconds / KIRO_TIMEOUT_SECONDS)", p.timeout),
+	}
+}
+
 // Run executes one prompt turn. onDelta is called on the caller's goroutine,
 // so it may write to an http.ResponseWriter.
 func (p *KiroProvider) Run(ctx context.Context, turn kiroTurn, onDelta func(kiroDelta) error) (res kiroResult, err error) {
@@ -299,8 +324,10 @@ func (p *KiroProvider) Run(ctx context.Context, turn kiroTurn, onDelta func(kiro
 	p.stats.active.Add(1)
 	defer p.stats.active.Add(-1)
 
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
+	defer func() { err = p.timeoutError(err, parent, ctx) }()
 
 	if err := p.ensureHome(); err != nil {
 		return res, err
@@ -1213,6 +1240,13 @@ func kiroConfigWithEnv(cfg KiroConfig, getenv func(string) string) KiroConfig {
 	// runtime survives container replacement; config.yaml still wins.
 	if strings.TrimSpace(cfg.HomeDir) == "" {
 		cfg.HomeDir = strings.TrimSpace(getenv("KIRO_HOME_DIR"))
+	}
+	// Lets a CI deploy raise the limit without a config.yaml edit; a value
+	// in config.yaml still wins.
+	if cfg.TimeoutSeconds <= 0 {
+		if v, err := strconv.Atoi(strings.TrimSpace(getenv("KIRO_TIMEOUT_SECONDS"))); err == nil && v > 0 {
+			cfg.TimeoutSeconds = v
+		}
 	}
 	// Like KIRO_ENABLED, the environment can only turn this on.
 	switch strings.ToLower(strings.TrimSpace(getenv("KIRO_TRUST_ALL_TOOLS"))) {
