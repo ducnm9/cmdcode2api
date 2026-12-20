@@ -158,10 +158,12 @@ jobs:
                 if [ "${KIRO_TRUST_ALL_TOOLS:-}" = "true" ]; then
                   printf 'KIRO_TRUST_ALL_TOOLS=true\n'
                 fi
-                case "${KIRO_TIMEOUT_SECONDS:-}" in
-                  ''|*[!0-9]*) ;;
-                  *) printf 'KIRO_TIMEOUT_SECONDS=%s\n' "$KIRO_TIMEOUT_SECONDS" ;;
-                esac
+                # No case/esac: with script_stop the action rewrites the
+                # script line by line, and a case arm's ";;" became a bash
+                # syntax error on the VPS. A non-number fails -gt quietly.
+                if [ "${KIRO_TIMEOUT_SECONDS:-0}" -gt 0 ] 2>/dev/null; then
+                  printf 'KIRO_TIMEOUT_SECONDS=%s\n' "$KIRO_TIMEOUT_SECONDS"
+                fi
               fi
             } > .env
             chmod 600 .env
