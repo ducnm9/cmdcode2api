@@ -70,6 +70,7 @@ Các file chính trong `internal/app/`:
 | `app.go` | `Run()`: parse flags, bootstrap, chế độ `--oauth`, startup |
 | `server.go` | HTTP server, routing, middleware chain, graceful shutdown, quota loop |
 | `handler.go` | Handler chat completions (stream + non-stream) & models; SSE→OpenAI |
+| `anthropic.go`, `anthropic_handler.go` | `/v1/messages`: Anthropic → `ChatRequest`, và SSE CC → content block Anthropic |
 | `cc.go` | **CCClient** upstream: rotation/failover, chuyển đổi OpenAI↔CC, parse SSE |
 | `config.go` | Schema `Config`, load/save YAML, migrate field legacy |
 | `accounts.go` | `Account` + `AccountPool` (round-robin, cooldown, views) |
@@ -94,7 +95,8 @@ Các file chính trong `internal/app/`:
 - Comment trong code viết bằng **tiếng Anh**. Message hướng tới người dùng
   (admin API) viết bằng tiếng Anh làm nguồn, rồi để i18n dịch — xem mục i18n.
 - Lỗi trả cho client phải theo **shape error của OpenAI** (`writeError`,
-  `writeErrorWithCode`). Đừng rò rỉ lỗi nội bộ thô.
+  `writeErrorWithCode`); riêng `/v1/messages` dùng shape của Anthropic
+  (`writeAnthropicError`). Đừng rò rỉ lỗi nội bộ thô.
 - Dùng typed error (`invalidRequestError`, `upstreamAPIError`,
   `quotaHTTPError`) + `errors.As` để phân loại; đừng so khớp chuỗi lỗi.
 - Trạng thái dùng chung được bảo vệ bằng mutex (`Config.mu`, `Account.mu`,
