@@ -94,7 +94,7 @@ func handleModelsWithPool(cfg *Config, pool *AccountPool, quota *QuotaService, e
 	return func(w http.ResponseWriter, r *http.Request) {
 		catalog := getModelCatalog()
 		allowed := poolAllowedModels(pool, quota, catalog)
-		filtered := make([]ModelInfo, 0, len(catalog))
+		filtered := make([]ModelInfo, 0, len(catalog)+len(extra))
 		for _, m := range catalog {
 			if m.Hidden {
 				continue
@@ -109,7 +109,18 @@ func handleModelsWithPool(cfg *Config, pool *AccountPool, quota *QuotaService, e
 		}
 		filtered = append(filtered, extra...)
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(ModelList{Object: "list", Data: filtered})
+		// type and display_name are the Anthropic spellings; Claude Code's model
+		// discovery reads this same list.
+		type listedModel struct {
+			ModelInfo
+			Type        string `json:"type"`
+			DisplayName string `json:"display_name,omitempty"`
+		}
+		listed := make([]listedModel, len(filtered))
+		for i, m := range filtered {
+			listed[i] = listedModel{ModelInfo: m, Type: "model", DisplayName: m.Name}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": listed})
 	}
 }
 

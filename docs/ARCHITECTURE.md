@@ -66,7 +66,7 @@ corsMiddleware → loggingMiddleware → securityHeaders → authMiddleware → 
 - **securityHeaders** — CSP, `X-Frame-Options: DENY`, `nosniff`,
   `Referrer-Policy: no-referrer`.
 - **authMiddleware** — bỏ qua public path (`isPublicPath`: `/health`, `/usage`,
-  `/webui*`, `/admin/*`, OPTIONS). Path khác cần `Authorization: Bearer <key>`;
+  `/webui*`, `/admin/*`, OPTIONS). Path khác cần `Authorization: Bearer <key>` hoặc `x-api-key`;
   tra `ClientKeyPool.Lookup`, kiểm tra enabled, nhét client-key ID vào context.
 
 Admin có lớp auth riêng (`adminAuth`) dùng `admin_password`, rate-limit theo IP.
@@ -92,6 +92,7 @@ khởi động lại. Nút "Refresh models" trên WebUI gọi
 | GET | `/usage` | không | `usage.Snapshot()` |
 | GET | `/v1/models` | Bearer client key | `handleModels` |
 | POST | `/v1/chat/completions` | Bearer client key | `kiroDispatch` → `handleKiroChat` (model `kiro/*`) hoặc `handleChatCompletions` |
+| POST | `/v1/messages` | client key (`x-api-key` hoặc Bearer) | `handleAnthropicMessages` |
 | * | `/webui`, `/webui/` | không (public) | `web.Handler()` (nếu bật WebUI) |
 | * | `/admin/*` | admin_password | `adminMux` qua `adminAuth` |
 | POST | `/admin/api/oauth/callback` | state token | `handleWebOAuthCallback` (ngoài adminAuth) |
@@ -128,6 +129,11 @@ handleChatCompletions
 
 **Bất biến quan trọng:** failover chỉ xảy ra **trước khi ghi byte đầu tiên** cho
 client. Khi stream đã bắt đầu, không bao giờ replay sang account khác.
+
+**`/v1/messages`** đi cùng luồng: `anthropicToChat` đổi request sang
+`ChatRequest` rồi gọi `cc.Send`; `consumeAnthropic` đưa event từ
+`ccEventNormalizer` vào `anthropicStreamWriter` (stream, có ping giữ kết nối)
+hoặc `anthropicCollector` (non-stream). Model Kiro chưa hỗ trợ ở endpoint này.
 
 `shouldFailover`:
 - Thử account khác: 401, 403, 429, 5xx, lỗi transport.

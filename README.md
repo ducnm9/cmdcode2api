@@ -5,6 +5,7 @@
 ## Features
 
 - OpenAI-compatible `POST /v1/chat/completions` (streaming and non-streaming) and `GET /v1/models` (filtered by config exposure rules and the all-enabled-accounts plan intersection, with 15-minute ETag/`304` catalog refresh)
+- Anthropic-compatible `POST /v1/messages` (streaming and non-streaming), usable from Claude Code and the Anthropic SDKs
 - Web tool endpoints `POST /v1/web-search` and `POST /v1/web-fetch` bridged to Command Code with multi-account failover
 - Multiple Command Code accounts with quota-aware load balancing and automatic failover (`401`/`403`/`429`/5xx), including per-account 429 cooldown
 - Multiple local client API keys with per-key request and token accounting
@@ -347,6 +348,8 @@ Usage is persisted to `usage.json`, which is ignored by git. Cached quota snapsh
 
 Returns the non-hidden upstream model catalog after applying `exclude_models`/`expose_models` filtering and the plan/credit intersection across all enabled accounts (failing open if no enabled account has quota/plan info yet). The catalog refreshes in the background every 15 minutes using conditional ETag (`If-None-Match` / `304`) requests. Each entry carries `context_window` and capability metadata when reported by upstream. When the Kiro backend is enabled, the configured `kiro/<id>` models are appended unfiltered.
 
+`type` and `display_name` are included for Anthropic clients.
+
 ### `POST /v1/web-search`
 
 Requires local client Bearer auth. Bridges web search requests to Command Code's `/v1/web-search` with multi-account rotation, failover, `X-Cmd-Zdr`, and `X-Session-Id` forwarding.
@@ -396,6 +399,25 @@ deepseek-ai/deepseek-v4-flash       ✗ wrong provider prefix
 Image data must be inline base64 (`data:image/...;base64,...`). Remote HTTP(S) image URLs and any other URL scheme are rejected with `400 invalid_request_error` — the gateway never downloads remote images.
 
 Upstream `inputTokenDetails.cacheReadTokens` is exposed in the response as `usage.prompt_tokens_details.cached_tokens`. `cacheWriteTokens` is available in `/usage` but not in the Chat Completions response, because OpenAI's standard usage schema has no cache-write field.
+
+### `POST /v1/messages`
+
+Anthropic Messages API on top of the same account rotation, model filtering, ZDR and usage accounting. The client key is accepted as `x-api-key` or `Authorization: Bearer` (on every client endpoint), and errors use the Anthropic shape. To use Claude Code:
+
+```bash
+export ANTHROPIC_BASE_URL=http://localhost:11434
+export ANTHROPIC_AUTH_TOKEN=<local-api-key>
+export CLAUDE_CODE_ATTRIBUTION_HEADER=0   # optional: keeps its attribution line out of the prompt
+claude --model claude-opus-5-5            # any ID or alias from /v1/models
+```
+
+- **Supported:** text, base64 images, plain-text documents, tools and tool results, thinking, `system` messages inside `messages`, and `ping` keep-alives while the upstream is silent.
+- **Effort:** `output_config.effort` maps to `reasoning_effort`. A level the model lacks is lowered to the nearest one it has, or omitted. `thinking: {"type":"disabled"}` maps to `off` where the model supports it.
+- **Thinking** is returned only when requested, with an empty `signature` because the upstream exposes none.
+- **Session affinity:** `X-Session-Id`, then `X-Claude-Code-Session-Id` (plus the agent ID for subagents), then the conversation hash.
+- **Rejected with `400`:** PDFs, image URLs, Anthropic server tools such as `web_search`, and `kiro/*` models.
+- **Accepted but not enforced:** `cache_control`, `stop_sequences`, `top_p`, `top_k`, `output_config.format`, `tool_choice: any`, and `disable_parallel_tool_use`; the gateway has no upstream field for them.
+- `/v1/messages/count_tokens` is not implemented; Claude Code falls back to its own estimate.
 
 ## Running behind nginx
 

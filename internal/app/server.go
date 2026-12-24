@@ -82,15 +82,20 @@ func authMiddleware(cfg *Config, keys *ClientKeyPool) func(http.Handler) http.Ha
 				next.ServeHTTP(w, r)
 				return
 			}
-			auth := r.Header.Get("Authorization")
-			if !strings.HasPrefix(auth, "Bearer ") {
-				writeError(w, 401, "authentication_error", "missing Authorization header")
+			presented := clientCredentials(r)
+			if len(presented) == 0 {
+				writeAuthError(w, r, "missing Authorization header")
 				return
 			}
-			key := strings.TrimPrefix(auth, "Bearer ")
-			ck := keys.Lookup(key)
-			if ck == nil || !ck.Enabled {
-				writeError(w, 401, "authentication_error", "invalid API key")
+			var ck *ClientKey
+			for _, key := range presented {
+				if found := keys.Lookup(key); found != nil && found.Enabled {
+					ck = found
+					break
+				}
+			}
+			if ck == nil {
+				writeAuthError(w, r, "invalid API key")
 				return
 			}
 			ck.RecordUsed()
@@ -98,6 +103,29 @@ func authMiddleware(cfg *Config, keys *ClientKeyPool) func(http.Handler) http.Ha
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+// clientCredentials lists the keys a request presents. Anthropic clients use
+// x-api-key, and may send an unrelated Authorization token beside it, so both
+// are candidates.
+func clientCredentials(r *http.Request) []string {
+	var out []string
+	if key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		out = append(out, key)
+	}
+	if key := r.Header.Get("X-Api-Key"); key != "" {
+		out = append(out, key)
+	}
+	return out
+}
+
+// writeAuthError answers in the error shape of the API being called.
+func writeAuthError(w http.ResponseWriter, r *http.Request, msg string) {
+	if r.URL.Path == anthropicMessagesPath {
+		writeAnthropicError(w, http.StatusUnauthorized, msg)
+		return
+	}
+	writeError(w, http.StatusUnauthorized, "authentication_error", msg)
 }
 
 func isPublicPath(path string) bool {
@@ -175,7 +203,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Cmd-Zdr, X-Session-Id")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Cmd-Zdr, X-Session-Id, X-Api-Key, Anthropic-Version, Anthropic-Beta, Anthropic-Dangerous-Direct-Browser-Access")
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(204)
 			return
@@ -219,6 +247,7 @@ func runServer(cc *CCClient, cfg *Config, usage *UsageTracker, ring *logRing) er
 	kiro.Start()
 	defer kiro.Close()
 	mux.HandleFunc("/v1/chat/completions", kiroDispatch(kiro, cfg, usage, handleChatCompletions(cc, cfg, usage)))
+	mux.HandleFunc("POST "+anthropicMessagesPath, handleAnthropicMessages(cc, kiro, cfg, usage))
 	mux.HandleFunc("/v1/models", handleModelsWithPool(cfg, pool, quotas, kiro.ModelInfos()...))
 	mux.HandleFunc("POST /v1/web-search", handleWebSearch(cc))
 	mux.HandleFunc("POST /v1/web-fetch", handleWebFetch(cc))
